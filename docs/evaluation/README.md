@@ -76,6 +76,7 @@
 ### 分级降级与判定开销（B 向）
 
 - `../tiered-degradation-config.md` — 分级路由 / `judgment.shadow` 配置口径；`record_only` 默认关，不改路由
+- `../host-powershell-spawn-guard.md` — 宿主级 powershell 子进程创建挂死：开关与判定（运行时降级前提，影响生产侧 `PowerShellTool`）
 
 ### 目标导向评测 / 评估场景
 

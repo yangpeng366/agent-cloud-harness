@@ -199,7 +199,7 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
             normalizedStatus,
             List.of(),
             normalizedStatus.equals("failed") && !outputText.isBlank() ? List.of("codex app-server output requires inspection") : List.of(),
-            0,
+            tokenUsageTotal(metadata),
             durationMs,
             Map.copyOf(metadata),
             outcomeFromStatus(normalizedStatus)
@@ -301,7 +301,7 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
             normalizedStatus,
             List.of(),
             normalizedStatus.equals("failed") && !outputText.isBlank() ? List.of("codex exec_json output requires inspection") : List.of(),
-            0,
+            tokenUsageTotal(metadata),
             durationMs,
             Map.copyOf(metadata),
             outcomeFromStatus(normalizedStatus)
@@ -333,7 +333,7 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
             "--listen",
             "stdio://"
         ));
-        List<String> command = launchSpec.command(appendProfileArgs(baseArgs, profile));
+        List<String> command = launchSpec.command(appendAppServerProfileArgs(baseArgs, profile));
         return new CodexExecutionPlan(
             command,
             prompt,
@@ -620,7 +620,53 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
     }
 
     /**
+     * app-server 子命令只接受 `-c key=value`，没有 `-m` / `-p` / `--profile`：
+     * codex-cli 0.169.0 收到 `-m` 会直接以 "error: unexpected argument '-m' found" 退出，
+     * 进程秒退而 harness 仍在等 initialize 响应，最终表现为 90s「initialize: timed out
+     * waiting for response」（harness5.db 的 codex-openai 两轮、events.jsonl 里可见 provider_recv
+     * 的 usage 提示）。因此 app-server 通道必须把 model/provider/profile 翻译成配置覆盖。
+     */
+    private List<String> appendAppServerProfileArgs(List<String> args, ProviderProfileConfig profile) {
+        if (profile == null || !profile.hasSubstantiveConfig()) {
+            return args;
+        }
+        ArrayList<String> result = new ArrayList<>(args);
+        if (!profile.modelProvider().isBlank()) {
+            result.add("-c");
+            result.add("model_provider=" + profile.modelProvider());
+        }
+        if (!profile.model().isBlank()) {
+            result.add("-c");
+            result.add("model=" + tomlString(profile.model()));
+        }
+        if (!profile.cliProfile().isBlank()) {
+            result.add("-c");
+            result.add("profile=" + tomlString(profile.cliProfile()));
+        }
+        if (profile.configOverrides() != null && !profile.configOverrides().isEmpty()) {
+            for (Map.Entry<String, String> entry : profile.configOverrides().entrySet()) {
+                result.add("-c");
+                result.add(entry.getKey() + "=" + entry.getValue());
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 把配置值渲染成 TOML 字符串字面量；codex `-c` 解析失败会退化为裸字面量，但显式加引号
+     * 才能保证含空格/连字符的值（如 `gpt-5.4`）被当成字符串而不是被 TOML 误读。
+     */
+    private String tomlString(String value) {
+        if (value == null) {
+            return "\"\"";
+        }
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    /**
      * 将 profile 配置追加到 CLI 启动参数（-c/-m/-p）。
+     * 仅用于 `codex exec` 通道：exec 子命令支持 -m/-p；app-server 请用
+     * {@link #appendAppServerProfileArgs(List, ProviderProfileConfig)}。
      */
     private List<String> appendProfileArgs(List<String> args, ProviderProfileConfig profile) {
         if (profile == null || !profile.hasSubstantiveConfig()) {
@@ -702,6 +748,26 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
             plan.cliProfile(),
             plan.configOverrides()
         );
+    }
+
+    /**
+     * 投影层（AgentRunService）用 result.tokenUsage() 写 metadata.token_usage；以前这里恒传 0，
+     * 导致真实 record_only 轮次在 agent_runs.metadata.token_usage 上显示 0 token，
+     * 只有 worker_metadata.provider_token_usage 有真值，凡按 token_usage 取数的口径都会漏账。
+     */
+    private int tokenUsageTotal(Map<String, Object> metadata) {
+        Object raw = metadata == null ? null : metadata.get("provider_total_tokens");
+        if (raw instanceof Number number) {
+            return Math.max(0, number.intValue());
+        }
+        if (raw instanceof String text) {
+            try {
+                return Math.max(0, (int) Long.parseLong(text.trim()));
+            } catch (NumberFormatException ignored) {
+                return 0;
+            }
+        }
+        return 0;
     }
 
     private String systemPrompt(TaskRuntimeContext context) {

@@ -249,6 +249,8 @@ class CodexAppServerWorkerExecutorTest {
             WorkerExecutionResult result = executor.executeOneRound(runtimeContext("codex"), "codex");
             assertEquals("completed", result.executionStatus());
             assertEquals(1234L, ((Number) result.metadata().get("provider_total_tokens")).longValue());
+            // 投影层写 agent_runs.metadata.token_usage 用的是 result.tokenUsage()，这里必须同口径带出真值。
+            assertEquals(1234, result.tokenUsage());
             Map<String, Object> usage = (Map<String, Object>) result.metadata().get("provider_token_usage");
             assertEquals(1234L, ((Number) usage.get("total_tokens")).longValue());
             assertEquals(1000L, ((Number) usage.get("input_tokens")).longValue());
@@ -834,8 +836,10 @@ class CodexAppServerWorkerExecutorTest {
         assertEquals("", cliProfileGetter.invoke(plan));
         assertTrue(command.contains("-c"));
         assertTrue(command.contains("model_provider=OpenAI"));
-        assertTrue(command.contains("-m"));
-        assertTrue(command.contains("gpt-5.4"));
+        // app-server 子命令不支持 -m；model 必须以 -c model="..." 形式下发，
+        // 否则 codex-cli 0.169.0 直接 "unexpected argument '-m'" 退出。
+        assertEquals(false, command.contains("-m"));
+        assertTrue(command.contains("model=\"gpt-5.4\""));
     }
 
     @Test
@@ -907,6 +911,35 @@ class CodexAppServerWorkerExecutorTest {
         assertTrue(command.contains("xopglm51"));
         assertTrue(command.contains("-p"));
         assertTrue(command.contains("monthly"));
+    }
+
+    @Test
+    void appServerPlanTranslatesProfileIntoConfigOverridesNotUnsupportedFlags() throws Exception {
+        // codex-cli 0.169.0 的 `codex app-server` 不接受 -m/-p；旧实现把 profile 参数直接拼在
+        // `app-server --listen stdio://` 后面，进程以 "unexpected argument '-m'" 秒退，
+        // harness 侧只能看到 90s 后 initialize 超时（harness5.db codex-openai 两轮）。
+        AgentProviderRegistry registry = new AgentProviderRegistry();
+        BuiltinAgentProviders.defaults().forEach(registry::register);
+        CodexAppServerWorkerExecutor executor = new CodexAppServerWorkerExecutor(registry, null);
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("task_type", "coding");
+        metadata.put("workspace", "D:\\gitAll\\agent-cloud-harness");
+        metadata.put("provider_model_provider", "OpenAI");
+        metadata.put("provider_model", "gpt-5.4");
+        metadata.put("provider_cli_profile", "premium");
+
+        Object plan = buildPlan(executor, runtimeContext("codex-openai", metadata), "D:\\gitAll\\agent-cloud-harness");
+        Method commandMethod = plan.getClass().getDeclaredMethod("command");
+        commandMethod.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<String> command = (List<String>) commandMethod.invoke(plan);
+
+        assertEquals(false, command.contains("-m"));
+        assertEquals(false, command.contains("-p"));
+        assertTrue(command.contains("model_provider=OpenAI"));
+        assertTrue(command.contains("model=\"gpt-5.4\""));
+        assertTrue(command.contains("profile=\"premium\""));
+        assertEquals("app-server", command.get(command.indexOf("--listen") - 1));
     }
 
     private TaskRuntimeContext runtimeContext(String workerId) {

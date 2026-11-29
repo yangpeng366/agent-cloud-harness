@@ -135,6 +135,35 @@ wire 只能是 `responses`；请求体大小（2KB/8KB/20KB）、worker 轮次�
 几乎不吃缓存。因此 M5「≤ 节省额 10%」只能在**同口径**下判：小任务用非缓存口径会直接否掉整个分级方案，
 真实判定应取代表性任务的加权口径，并在 Bitable 里登记口径，禁止混算。
 
+### M5 样本账与聚合工具（2026-11-28）
+
+聚合工具：`scripts/measure_judgment_token_share.py`（只读，不写库）。按 task 配对「判定 token」与「执行侧 provider 自报 token」，
+输出逐任务明细 + 中位数 / P25 / P75。
+
+```
+python scripts/measure_judgment_token_share.py --db-dir .tmp/m5-record-only-run --markdown
+```
+
+截至 2026-11-28，`.tmp/m5-record-only-run` 下 5 个库共 7 个任务，**只有 1 个是可用于 M5 结论的有效样本**：
+
+| 样本 | 来源 | 判定 token | 算不算有效 M5 样本 | 理由 |
+|---|---|---|---|---|
+| M5 judgment token share probe / probe 2 | `harness.db` | 无 | 否 | review 通道 503（HTTP_2 明文 h2c 升级被网关路由不到），usage 取不到，`judgment_*` 字段压根没落 |
+| M5 review-model isolation probe / contention probe | `harness2.db` | 无 | 否 | 同上，review 503 |
+| M5 stub-ledger probe | `harness3.db` | 2580 | **否** | `reviewModel=stub-review`，stub 恒返回 `usage.input=1234 / output=56`，与真实 prompt 大小无关，只能验「账本管线通了」，数字是合成的 |
+| M5 real review probe | `harness4.db` | 2079 | **是** | 真实 review（`reviewModel=codex`），HTTP_1_1 修复后 200；6.27% / 84.86% |
+| probe minimal（退化输入：仅标题、无 goal） | `harness5.db` | 见下 | 是 | 真实 review；退化输入探的是 M5 比值的**最坏情况**（worker 产出最小 → 判定占比最高） |
+
+结论：**「样本不足」的根因不是记账口径缺失，而是 503 修复前的样本没有 token**；503 修好后每次判定都落了 `judgment_*`。
+要凑够代表性样本，必须用**真实 review model** 跑；stub 样本不可汇入中位数（stub 的 usage 是常数）。
+
+工具自身修掉的三个缺陷（已实测，均不改变既有样本数值，因历史样本 `judgment_cached_tokens` 皆为 0）：
+
+- `--db` 重复传时 argparse 的 store 语义只保留最后一个，**静默丢库**（样本量本就是结论前提）。改为 `action="extend"` 累加。
+- 判定侧合计原本按 `input + output + cached` 累加，但 provider 的 `input_tokens` 已内含 `cached_tokens`，叠加即重复计数；
+  改为 `input + output`，与 `ExperimentRunService#judgmentTokenShare` 同口径（cached 仅作信息项回报）。
+- 本机 Python 的 stdout 默认 gbk 而控制台代码页为 65001，中文 notes 输出成乱码；统一按 UTF-8 输出。
+
 ### 复现环境注意（本机已踩，非代码缺陷）
 
 - `D:\repository` 与 `C:\Users\47037\.m2` 都是指向已不存在目标的**悬空 Junction**，`mvn` 直接报
@@ -145,8 +174,96 @@ wire 只能是 `responses`；请求体大小（2KB/8KB/20KB）、worker 轮次�
 
 ### 未完成项（blocker）
 
-- M5 目前只有 1 个单句任务样本（判定 2079 vs 执行 31091），样本不足以进 Bitable 结论；下一步要跑一批代表性任务，
-  输出 `judgment_token_share` 的中位数与四分位。
+- M5 有效样本仍只有 1 个（`harness4.db`，判定 2079 vs 执行 31091）。2026-11-29 用聚合脚本重跑
+  `.tmp/m5-record-only-run` 全部 5 个库：8 个任务里只有 2 个能配对（`harness3.db` stub + `harness4.db` 真实 review），
+  `total` 口径 median 6.96%（P25 6.61% / P75 7.31%）、`non-cached` 口径 median 85.54%。
+  **去掉 stub 后真实样本仍是 n=1**，中位数没有统计意义，不得据此下"判定开销 ≤ 节省额 10%"的结论。
+  聚合工具已就位（见上节），缺的是**用真实 review model 跑的一批代表性任务**：
+  `judgment.shadow.profile=record_only` + 真实 review model，每跑完一个任务用 `--db-dir .tmp/m5-record-only-run --markdown` 汇一次。
+  **stub 样本不得汇入中位数**（usage 是常数）。
+- `harness5.db` 的 6 条决策都**没有** `judgment_*` 字段，原因不是记账缺失，而是这些轮次压根没走 LLM 判定：
+  两个任务都至少有一轮 worker 失败（`run.failed`），`continueNode` 走的是 `recoveryDirective` 规则分支
+  （same-worker retry / handoff），按设计只有实测 usage 才写 `judgment_*`，不写 0 冒充消耗。
+  → 「record_only 要产出真实 LLM 输出并落判定 token」的前提是**worker 轮次先跑通**。
 - `ExperimentRunService` 的 `judgment_token_share` 只在实验跑链路聚合；record_only 旁路账目前只有决策 metadata 一份，
   尚未有判定开销的定期聚合产物（CLI 侧仍是 `DecisionEventStatsCli` 的计数口径，不含 token）。
 
+
+### worker 超时判定为 "timeout" 但输出全丢：CompletableFuture.cancel(true) 不中断线程（2026-11-28 实测）
+
+**症状**：`harness5.db` 的 `probe minimal`（退化输入，仅标题无 goal）第一轮被判 `worker codex failed: timeout`，
+而该轮 run 目录 `events.jsonl` 为 **0 字节**，`last_message.md` / `metadata.json` 完全缺失——超时后没有任何可复盘的现场。
+
+**根因（两层）**：
+
+1. 直接原因：退化输入（无 goal，`next_step_not_yet_clear`）让 worker 转入开放式摸仓，单轮跑了 11 分钟以上，
+   超过 strong tier 的 600s 上限。codex 侧证据：`sessions/2026/11/28/rollout-2026-11-28T20-36-42-01a22228-*.jsonl`
+   写到最后一条时间戳 `12:48:04.957Z`（= 20:48:04 本地），比 harness 判超时（20:46:39）还晚 85 秒；
+   其 reasoning 里已自述 "My round hit a hard 10-minute worker budget (600.025s) and was marked failed"。
+2. 真正的缺陷：`ControlNodeGraph#executeOneRoundWithTimeout` 用 `CompletableFuture.supplyAsync` 起 worker，
+   超时后调 `future.cancel(true)`——但 **CompletableFuture 的 mayInterruptIfRunning 无效，cancel 不会中断正在执行的线程**。
+   线程 dump 实测（`jstack <harness pid>`）：
+   `ForkJoinPool.commonPool-worker-1` elapsed=858s 仍停在
+   `CodexAppServerWorkerExecutor$JsonRpcSession.nextEnvelope(...:1385)` → `Thread.sleep(10)`。
+   连带三害：(a) commonPool 线程被永久占用；(b) executor 的 `finally { process.destroyForcibly(); }` 永不执行，
+   codex app-server 子进程变成孤儿（`codex.exe app-server --listen stdio://` 仍存活）；
+   (c) `events` 缓冲区永不 flush，整轮输出丢失。
+
+**修法**（已改，见 `ControlNodeGraph.java`）：改用 `ExecutorService.submit` 返回的 `Future`，其 `cancel(true)` 会真正
+`Thread.interrupt` 工作线程，于是 executor 的 `InterruptedException` 分支得以走到 `finally`，进程被回收、run files 被 flush。
+
+**验证**：主源码改动已随 `mvn -o -s .tmp\m2-settings2.xml -q -DskipTests package` 整体编译通过（含 shaded jar 重建）；
+线程级回归（超时后线程确实退出、app-server 子进程确实被杀）**尚未补单测，待补**。
+
+**对 M5 的含义**：退化输入的代价不只是"worker 产出最小"，它还会把 worker 拖成长时开放式探索，
+从而放大触发 600s 超时的概率；而超时判定本身又会吞掉产出，令该样本不可用。
+
+### codex app-server 通道 `-m` / `-p` 不被识别 → 90s「initialize: timed out waiting for response」（2026-11-29 实证）
+
+**症状**：`harness5.db` 的 `codex-openai` 两轮（`arun_6904d99676984440`、`arun_a227debaa695495f`）都在 90s 后失败，
+`summary` 恒为 `initialize: timed out waiting for response`，`token_usage=0`，没有任何 LLM 输出。
+
+**根因**：不是 stdio 通道问题（11-22 的提前关 stdin 已修），而是**启动参数形态**。
+该轮 provider 事件日志（`.tmp/m5-record-only-run/.tmp/provider-runs/codex/task_29ae4e1b23134838/run-1795870480474-codex-openai/events.jsonl`）只有 4 行：
+
+```
+{"direction":"harness_send","line":"{\"method\":\"initialize\",...}"}
+{"direction":"provider_recv","line":"error: unexpected argument '-m' found"}
+{"direction":"provider_recv","line":"Usage: codex app-server [OPTIONS] [COMMAND]"}
+{"direction":"provider_recv","line":"For more information, try '--help'."}
+```
+
+`codex-openai` 这个 lane 带 `provider_model_provider=OpenAI` + `provider_model=gpt-5.4`，
+`buildPlan` 把 profile 直接拼成 `app-server --listen stdio:// -c model_provider=OpenAI -m gpt-5.4`；
+而 codex-cli 0.169.0 的 `app-server` 子命令**只接受 `-c key=value`**，没有 `-m`、`-p`、`--profile`。
+进程因参数错误秒退，harness 还在一行行等 initialize 响应，于是表现为"初始化超时"，且被归类成
+`provider_runtime_transient`（可重试）——重试多少次都是同样的参数错误。
+
+**修法**（`CodexAppServerWorkerExecutor`）：新增 `appendAppServerProfileArgs`，app-server 通道把 profile 翻译成配置覆盖：
+`model_provider=<v>`、`model="<v>"`、`profile="<v>"`，`configOverrides` 仍按 `-c k=v` 下发；
+`codex exec` 通道（`exec` 支持 `-m/-p`）继续走原 `appendProfileArgs`，互不影响。
+
+**顺带修掉的漏账**：`WorkerExecutionResult.tokenUsage` 之前恒传 `0`，而 `AgentRunService` 用它写
+`agent_runs.metadata.token_usage`，导致真实轮次（`arun_7be8c3ea61f74683`，实际 954669 in / 124768 out）
+在投影层显示 `token_usage: 0`，只有 `worker_metadata.provider_token_usage` 有真值。
+现在改为从 `provider_total_tokens` 取真值（`tokenUsageTotal`）。
+
+**验证（真实 CLI，非 mock）**：
+
+```
+# 旧形态：与失败轮次 events.jsonl 完全一致
+codex app-server --listen stdio:// -c model_provider=OpenAI -m gpt-5.4 < init.json
+→ error: unexpected argument '-m' found        (120 字节，退出码 1)
+
+# 新形态：同一份 initialize 请求能得到响应
+codex app-server --listen stdio:// -c model_provider=OpenAI -c model=gpt-5.4 < init.json
+→ {"id":1,"result":{"userAgent":"probe/0.169.0 (Windows 10.0.26340; x86_64)","codexHome":"C:\\Users\\47037\\.codex",...}}
+```
+
+单元测试：`CodexAppServerWorkerExecutorTest` 25/25 通过（新增 `appServerPlanTranslatesProfileIntoConfigOverridesNotUnsupportedFlags`，
+改写 `codexBuildPlanIncludesWorkerProfileArgsAndMetadata` 断言 `-m` 不出现、`model="gpt-5.4"` 出现，
+并在 token ledger 用例中断言 `result.tokenUsage()==1234`）。
+
+**尚未闭环**：端到端 record_only 任务重跑（重建 jar + 真实 review model + 落 `judgment_*`）本轮未做；
+另外 `harness5.db` 里"round 已完成却按失败走 recovery handoff"的现象（12:54:29 轮次 completed，12:54:39 却判
+`Worker round failed with transient runtime/provider error`）仍是未解释项，下一轮要用 run metadata + merge 逻辑定位。
