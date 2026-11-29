@@ -31,7 +31,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -2493,9 +2495,18 @@ public class ControlNodeGraph {
      */
     private WorkerExecutionResult executeOneRoundWithTimeout(TaskRuntimeContext ctx, String workerId) {
         long timeoutSeconds = effectiveWorkerTimeoutSeconds(workerId);
-        CompletableFuture<WorkerExecutionResult> future = CompletableFuture.supplyAsync(
-            () -> workerExecutor.executeOneRound(ctx, workerId)
-        );
+        // 必须用 ExecutorService 而不是 CompletableFuture.supplyAsync：CompletableFuture.cancel(true)
+        // 不会中断正在执行的线程（mayInterruptIfRunning 对 CompletableFuture 无效），超时后 worker 线程
+        // 仍卡在 app-server 读流里，后果有三：线程泄漏、codex app-server 子进程不退出、run files 的
+        // events 缓冲区永不 flush —— 整轮输出丢失且无从复盘。ExecutorService.submit 返回的 Future 在
+        // cancel(true) 时会真正 interrupt 工作线程，executor 的 InterruptedException 分支才会走到
+        // finally { process.destroyForcibly(); runFiles.closeQuietly(); }。
+        ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "agentcloud-worker-" + workerId);
+            thread.setDaemon(true);
+            return thread;
+        });
+        Future<WorkerExecutionResult> future = executor.submit(() -> workerExecutor.executeOneRound(ctx, workerId));
         try {
             return future.get(timeoutSeconds, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
@@ -2510,6 +2521,9 @@ public class ControlNodeGraph {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Worker execution interrupted: worker=" + workerId, e);
+        } finally {
+            future.cancel(true);
+            executor.shutdownNow();
         }
     }
 
