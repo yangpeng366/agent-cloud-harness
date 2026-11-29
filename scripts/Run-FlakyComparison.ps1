@@ -36,6 +36,16 @@ param(
     # Isolated checkout for the real-worker tasks. Forwarded to both legs so the
     # baseline tasks edit a disposable git worktree instead of the live worktree.
     [string]$WorkspaceRoot = '',
+    # Durable evidence ledger (docs/evidence/flaky-comparison-ledger.jsonl). The raw
+    # reports live under .tmp/ and are pruned after 7 days; the ledger is the only
+    # git-tracked record of pass_rate / p50 / p95, so it is appended by default.
+    [string]$LedgerPath = '',
+    [ValidateSet('', 'short', 'medium', 'long', 'mixed', 'unknown')]
+    [string]$Bucket = '',
+    [ValidateSet('seed', 'compare', 'backfill')]
+    [string]$PassName = 'compare',
+    [string]$LedgerNote = '',
+    [switch]$NoLedger,
     [string[]]$ExpectedElementAutomationId = @(),
     [string[]]$ExpectedElementControlType = @(),
     [string[]]$ExpectedElementNameContains = @(),
@@ -208,6 +218,21 @@ Write-Host "diff pass_rate: $($diffSummary.pass_rate)"
 Write-Host "structured pass_rate: $($structuredSummary.pass_rate)"
 if ($null -ne $summary.pass_rate_lift) {
     Write-Host ("pass_rate_lift: {0:+#0.000;-#0.000;0}" -f $summary.pass_rate_lift)
+}
+
+if (-not $NoLedger) {
+    . (Join-Path $PSScriptRoot 'lib\FlakyComparisonLedger.ps1')
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $resolvedLedgerPath = if ([string]::IsNullOrWhiteSpace($LedgerPath)) {
+        Join-Path $repoRoot 'docs\evidence\flaky-comparison-ledger.jsonl'
+    } elseif ([System.IO.Path]::IsPathRooted($LedgerPath)) {
+        $LedgerPath
+    } else {
+        Join-Path $repoRoot $LedgerPath
+    }
+    $ledgerRecord = ConvertTo-FlakyComparisonLedgerRecord -Summary $summary -PassName $PassName -Bucket $Bucket -Note $LedgerNote
+    $ledgerResult = Add-FlakyComparisonLedgerRecord -Path $resolvedLedgerPath -Record $ledgerRecord
+    Write-Host "ledger: $resolvedLedgerPath ($($ledgerResult.key), replaced=$($ledgerResult.replaced))"
 }
 
 if ($diffExit -ne 0 -or $structuredExit -ne 0) { exit 1 } else { exit 0 }

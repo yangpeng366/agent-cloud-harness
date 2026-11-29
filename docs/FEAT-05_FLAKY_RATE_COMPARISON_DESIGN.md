@@ -51,7 +51,7 @@ pwsh -File scripts/Run-BaselineMatrixRealWorkerSmoke.ps1
 
 ### 2.3 数据落点
 
-每次跑产出一份报告 JSON：
+每次跑产出一份报告 JSON（落在 `.tmp/`，gitignored，且 `-Cleanup` 会删 7 天前的报告）：
 
 `
 .tmp/flaky-comparison/
@@ -59,6 +59,21 @@ pwsh -File scripts/Run-BaselineMatrixRealWorkerSmoke.ps1
   feat05-structured-<stamp>.json  # openeyes_structured 模式报告
   summary-<stamp>.json             # 聚合对比报告
 `
+
+**持久化账本（git-tracked）**：`Run-FlakyComparison.ps1` 跑完会把聚合结果 upsert 进
+`docs/evidence/flaky-comparison-ledger.jsonl`（一行一个 JSON 对象，键 `<bucket>|<pass>|<stamp>`）。
+参数：`-NoLedger` 关闭、`-PassName seed|compare` 标注遍次、`-LedgerNote` 记口径备注。
+
+为什么：三桶的 pass_rate / p50 / p95 曾只以散文形式存在于 `docs/INITIATIVES/FEAT-05.md`，
+原始报告一周内即被清理；账本让这些数字可查询、可 diff、可复算。
+
+读取：
+
+```bash
+pwsh -File scripts/Show-FlakyComparisonLedger.ps1            # 全量表格
+pwsh -File scripts/Show-FlakyComparisonLedger.ps1 -Latest    # 每 bucket/pass 最新一条
+pwsh -File scripts/Show-FlakyComparisonLedger.ps1 -Bucket long -Json
+```
 
 聚合报告字段：
 

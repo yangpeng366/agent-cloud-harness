@@ -24,6 +24,7 @@ $suites = @(
     @{ Path = 'tests\Run-JevPatrolL3Pipeline.ps1'; Name = 'e2e-pipeline'; EmitSummary = $false }
     @{ Path = 'tests\phase25_smoke.ps1'; Name = 'phase25-smoke'; EmitSummary = $false }
     @{ Path = 'tests\Test-RunFlakyComparison.ps1'; Name = 'flaky-comparison'; EmitSummary = $true }
+    @{ Path = 'tests\Test-FlakyComparisonLedger.ps1'; Name = 'flaky-ledger'; EmitSummary = $true }
     @{ Path = 'tests\Test-JevApi.ps1'; Name = 'jev-api'; EmitSummary = $true }
     @{ Path = 'tests\Test-JevPatrolL3Roundtrip.ps1'; Name = 'jev-roundtrip'; EmitSummary = $true }
     @{ Path = 'tests\Test-JevHeuristicComparison.ps1'; Name = 'jev-heuristic-comparison'; EmitSummary = $true }

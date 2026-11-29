@@ -106,3 +106,13 @@
 ⑤ 修复 `scripts/lib/ScreenshotCompare.ps1`：改像素级比较（`System.Drawing` LockBits 24bpp，逐像素 RGB 通道差、容差 32、`similarity = 1 - diff/sampled`、`>= 0.95` 判 PASS；仅宽高不等才 `size_mismatch`，并回传双方宽高）。保留 `bytes_sampled` / `bytes_over_tolerance` 字段名兼容 `ScreenshotDiffAssertion.ps1`，报告 schema 不变。测试：`Test-ScreenshotCompare` 21/21（新增「同尺寸不同内容不再 size_mismatch」回归用例）、`Test-ScreenshotDiffAssertion` 41/41、`Test-RunFlakyComparison` 42/42。
 
 ⑥ 修复后 compare 遍 #3 stamp `20261126-203934`（TopMost 窗口）：diff 3/3 PASS，similarity 全 0.98（436671 采样像素 / 7303 差异像素，三 case 完全一致 → 差异来自窗口外圈采集边距，确定性），p50=5354ms / p95=7200ms；structured 3/3 PASS，p50=4900ms / p95=5024ms；lift=0。结论：long 桶两腿 pass_rate 均 1.0，结构化腿 p50 快 454ms、p95 快 2176ms，确定性布局下像素腿也不 flake——「structured 更高 pass_rate」在本口径下无证据支持，其价值在 z-order/遮挡无关与耗时更稳。
+
+2026-11-29（auto-patrol，把读数固化为 git-tracked 账本 + 修一处早就变红的 smoke）：本轮按「下一步」去取 long 桶 seed 遍输出与最新 stamp 的两腿读数，发现**原始证据已全部丢失**——`.tmp/flaky-comparison/` 与 `.tmp/openeyes-ui-assertion/` 均不存在（`.tmp/` 被 gitignore，且 `Run-FlakyComparison.ps1 -Cleanup` 删 7 天前报告），三桶的 pass_rate / p50 / p95 只剩本轮之前的散文记录。三处落地：
+
+① 新增 `scripts/lib/FlakyComparisonLedger.ps1` + `docs/evidence/flaky-comparison-ledger.jsonl`：`Run-FlakyComparison.ps1` 跑完把聚合结果 upsert 进 git-tracked 账本（键 `<bucket>|<pass>|<stamp>`，新参数 `-LedgerPath/-Bucket/-PassName/-LedgerNote/-NoLedger`）。回填 7 条历史 stamp（含 long 桶 seed 20261126-200204、compare 三次 201036/202744/203934 的失败-定位-修复完整轨迹，`source=doc-backfill`）。
+
+② 新增 `scripts/Show-FlakyComparisonLedger.ps1`（只读）：`-Latest` 按 bucket/pass 取最新、`-Bucket long` 过滤、`-Json` 原始输出。当前 long 桶读数（即本轮「下一步」要求的两腿数字）：**compare 最新 stamp `20261126-203934`：diff pass_rate=1.0 / p50=5354ms / p95=7200ms；structured pass_rate=1.0 / p50=4900ms / p95=5024ms / lift=0**；seed 遍 `20261126-200204`：diff 1.0 / 2578 / 2677ms，structured 1.0 / 4159 / 4497ms。三桶两腿 pass_rate 全 1.0，lift 恒 0。
+
+③ 修掉一处本轮发现的真实缺陷：ledger 的 `Read-FlakyComparisonLedger` 用 `return ,$array`，调用侧 `@()` 得到「单元素数组里套数组」，被当作一条记录回写后每写一次就多一层 `[[[` 嵌套（首版 7 条回填的首行已成 5 层嵌套）。改为返回扁平数组 + 读时拒绝 `[` 开头的行/缺 stamp 的记录，并加回归测试。同时 `tests/phase25_smoke.ps1` 自 11-27 像素化改造后一直红（仍用 1000 个随机字节当 PNG，`Image.FromFile` 抛 invalid input），改为 `System.Drawing` 生成真 PNG；runner 从 16 套件 / 338 通过 / 1 失败 变为 **16 套件 / 339 通过 / 0 失败**。
+
+证据口径：`pwsh -File scripts/Show-FlakyComparisonLedger.ps1 -Latest`。
