@@ -1515,7 +1515,11 @@ class TaskHandlerControlActionHttpTest {
                                                                        String requestId,
                                                                        String expectedStatus) throws Exception {
         AssertionError lastFailure = null;
-        for (int attempt = 0; attempt < 20; attempt++) {
+        // Async recovery runs on a virtual thread and includes packet build + worker routing;
+        // cold-JIT runs routinely take 1-3s, which the old 20x50ms (1s) budget missed.
+        // Keep the same assertions, only widen the deadline to 10s.
+        long deadlineMs = System.currentTimeMillis() + 10_000L;
+        while (System.currentTimeMillis() < deadlineMs) {
             HttpResponse<String> jobsResponse = harness.client.send(
                 HttpRequest.newBuilder(harness.uri("/api/v1/tasks/" + taskId + "/recovery_jobs?limit=5"))
                     .GET()

@@ -232,7 +232,11 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
             // On Windows, codex exec --json reads stdin even when prompt is on CLI.
             // Closing a PIPE immediately causes codex to hang. Redirecting from
             // NUL (Windows) or /dev/null (Unix) gives an immediate clean EOF.
-            if (isWindows) {
+            // cmd_file launchers cannot carry the prompt as an argv element (cmd.exe
+            // re-parsing breaks on multi-word args), so prompt.txt is the stdin source.
+            if ("cmd_file".equals(plan.launchMode()) && runFiles.promptPath() != null) {
+                builder.redirectInput(runFiles.promptPath().toFile());
+            } else if (isWindows) {
                 builder.redirectInput(new java.io.File("NUL"));
             } else {
                 builder.redirectInput(new java.io.File("/dev/null"));
@@ -380,14 +384,21 @@ public class CodexAppServerWorkerExecutor implements WorkerExecutor {
                                          CodexExecutionPlan plan) {
         ArrayList<String> args = new ArrayList<>();
         args.add("exec");
+        args.add(CODEX_EXEC_NO_ALT_SCREEN_FLAG);
         args.add("--json");
         args.add("-o");
         args.add(runFiles.lastMessagePath().toString());
         args.add("--skip-git-repo-check");
-        // Pass prompt as CLI arg instead of stdin redirect (avoids Windows file lock issues)
-        String prompt = plan.prompt();
-        if (prompt != null && !prompt.isBlank()) {
-            args.add(prompt);
+        // Windows .cmd/.bat launchers go through `cmd.exe /c`, which re-parses the whole
+        // command line: a multi-word prompt loses its trailing quote and the batch's own
+        // `if "%1"==...` parsing dies (cmd prints `line was unexpected at this time`, the
+        // process exits 255). For those launchers the prompt is fed on stdin from
+        // prompt.txt instead (see executeExecJsonRound). Direct launchers keep the argv form.
+        if (!"cmd_file".equals(plan.launchMode())) {
+            String prompt = plan.prompt();
+            if (prompt != null && !prompt.isBlank()) {
+                args.add(prompt);
+            }
         }
         return config.launchSpec().command(appendProfileArgs(args, toProfileConfig(plan)));
     }
