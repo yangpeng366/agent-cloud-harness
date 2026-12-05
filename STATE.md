@@ -958,3 +958,58 @@ elease | 维持 | docs/release/README.md | 本轮未触及 |
   low=M5 中位数口径仍只覆盖 n=5 的单一批次，跨批次代表性不足。
 - 下一步：用修好的 harness 再跑一轮 M5 批量采样（`scripts/Run-M5SampleBatch.ps1`），确认样本不再因「完成轮次被误判失败」
   被排除，并扩充真实 review 样本到跨批次 n≥10，使中位数口径具备统计意义。
+
+## 2026-12-05 巡检写回（NEW · OpenEyes UI 自动化接入：FEAT-05 短桶 compare 遍真跑，首个非零 lift）
+
+- 本轮 stdin 的「下一步」（短桶 seed 遍）经核已在 HEAD `5250f84` 完成，故改按 FEAT-05 卡记录的真正下一步执行：
+  显式放宽轮询窗后跑 compare 遍。harness 起在 18082（`Run-HarnessWithCcx.ps1 -Port 18082`，CCX 3688 在听，
+  `/api/v1/health` 报 `llm.available=true, model=codex`、`eyes_mcp.status=disabled` 属本方向默认口径）；
+  目标窗口 `Start-OpenEyesBaselineTarget.ps1 -TopMost`（hwnd 50793056 / 729x599 / 17 个 UIA 元素）；
+  worker 隔离在 `D:\_ach-featurun-wt-1213`；harness JAR 本轮重建（含未提交的 ControlNodeGraph 修复）。
+- 读数（stamp `20261205-122218`，账本键 `short|compare|20261205-122218`，`source=run`）：
+  **diff 腿 pass_rate=0.0 / comparable=1 / p50=p95=3145ms / exit=1；structured 腿 pass_rate=1.0
+  / 17 元素 / 3 check 全 PASS / p50=p95=3811ms / exit=0；`pass_rate_lift=+1.000`**——FEAT-05 开卡以来首个非零 lift。
+- 机制已定位到证据：两条腿抓到**同一个被最小化的目标窗口**（diff 腿 capture 得 270x46 残桩 116B ->
+  `size_mismatch` FAIL；structured 腿 report 里窗口同为 x=-41667,y=-41667,270x46，但读 UIA 树仍拿 17 元素全 PASS）。
+  补测：窗口 `ShowWindow(SW_RESTORE)` 还原后同路径重跑，`size_mismatch` 消失、进入真实像素比较
+  （similarity=0.5388），证明残桩 100% 归因于最小化而非布局变化。该失效模式在两条腿各自 ~10 分钟 worker
+  轮次内各复现一次（20:32:48 / 20:43:15），触发原因本轮未定位，不臆断。
+- 口径修正（实测）：OpenEyes MCP 现为 **24 个 tool**（`Run-OpenEyesStartupSmoke.ps1 -Go` ->
+  openeyes/1.26.0 / tool_count=24 / durationMs=5046），HW-13 / FEAT-04 / Bitable 方向描述里的「13 tool」已过期；
+  OpenEyes CLI 至今无 Vimium-style letter hint 子命令，故 `docs/OPENEYES_UI_AUTOMATION_RESEARCH.md`
+  覆盖盲区第 3 条只能由 ACH 自研补齐，无上游可借。
+- 附带落盘（另一方向 B 的待提交成果，本轮一并提交以免丢失）：ControlNodeGraph 完成轮次自指误报修复 +
+  `scripts/Run-RecordOnlyProbe.ps1` / `scripts/verify_record_only_probe.py` + `scripts/Run-M5SampleBatch.ps1` +
+  `scripts/measure_judgment_token_share.py` 的账本能力 + `docs/m5-sample-ledger.jsonl`（commit `75614cc`）。
+- 写回：`docs/INITIATIVES/FEAT-05.md`、`docs/INITIATIVES/HW-13.md`、`docs/INITIATIVES/FEAT-04.md`、
+  `docs/evaluation/PROGRESS.md`、`docs/evaluation/runs/flaky-comparison-ledger.jsonl`、本文件。
+- blocker：high=无；medium=「Vimium-style letter hint」覆盖盲区无卡无实现，且上游 OpenEyes 无此能力，只能自研；
+  low=diff 腿 `terminal_run_count` 门槛不稳（worker 轮次 600s 超时 -> same_worker_retry -> 任务停 active），
+  要拿「两腿都 exit=0」须放宽 worker 超时或换更短任务；`tests/fixtures/` 为 gitignore 的本地残留，不入库。
+- 下一步：为「Vimium-style letter hint」立卡定判据（落点建议 `scripts/lib/` 内独立 overlay 模块 + CDP
+  键入激活 + 合同测试），并让 FEAT-05 的 compare 遍以「两腿 exit=0」复跑一次确认口径稳定。
+
+## 2026-12-06 巡检写回（B 向：M5 第二批真跑，自指误报修复在批次尺度生效，跨批次 n=12）
+
+- 本轮 stdin 的「下一步」（用新 jar 跑 1 个 pin codex-openai 的 record_only 短任务）经核已在 HEAD `75614cc`
+  完成（12-05 轮实测 4/4 PASS），故按本方向最新写回的真实下一步执行：用修好的 harness 再跑一轮 M5 批量采样。
+- 跑法 `pwsh -NoProfile -File scripts\Run-M5SampleBatch.ps1 -Port 18100`；jar 于 07:42:20 重建
+  （SHA256 `BDB9CBE266ACCED399870C4946C41F92F4F44BE1BA48864AEAF52DB5F757FCEE`），
+  同批 `ControlNodeGraphActionResolutionTest` 48/0 绿；run dir `.tmp/m5-batch-20261206-074241/`；
+  账本 `docs/m5-sample-ledger.jsonl` +7 行（append-only）。
+- 修复在批次尺度生效（同任务集 A/B）：12-05 批 5/7 有效（s3、s7 被排除，metadata 带
+  `failure_class=worker_runtime_transient` / `auto_same_worker_retry_count=1` /
+  `recovery_stage=same_worker_retry_scheduled`，日志 `[Recovery]` 4 行）；
+  12-06 批 **7/7 有效、excluded=0、`task_recovery_jobs=0`、`[Recovery]` 0 行、`agent_runs=7`（每任务恰好 1 轮）**，
+  7 任务终态 done / `control_node=end` / `waiting_reason=None`，
+  `exit_code=0` + `execution_outcome=COMPLETED` + `provider_turn_status=completed` 齐全。
+  本批 worker 输出再次踩坑（s3 含 `failed to start`，s5/s7 含四个失败字面量），修后未误判，且都落了真实 `judgment_*`。
+- M5：本批 n=7 median 9.11%（min 5.22% / max 13.01%）；账本跨两批累计 n=12 real 样本，
+  逐样本中位数 **8.42%**（P25 7.20% / P75 10.31%）≤ 10% 门限，但 token 池化加权 **10.33%** 仍越门限
+  ——判定开销随 worker 产出体量近似线性放大，分级降级须给产出体量设上限，不能只给「是否判定」设开关。
+- 写回：`docs/tiered-degradation-config.md`（新增「M5 第二批」节）、`docs/provider/PROGRESS.md`、
+  `docs/m5-sample-ledger.jsonl`（+7 行）、本文件。
+- blocker：high=无；medium=M5 两口径结论不同（8.42% vs 10.33%），口径须登记且禁止混算，
+  仓库内已登记、Bitable 侧未写；low=M1 缺配对对照组、M4 缺负类样本，产出体量阈值无实验支撑。
+- 下一步：把 M5 口径登记到 Bitable（append-only），并设计一轮带对照组的 M1 配对实验
+  （同任务集开/关判定，bootstrap CI 下界 >10% 降本）；M4 需先造负类样本（该判定不判定 / 不该判定却判定）。

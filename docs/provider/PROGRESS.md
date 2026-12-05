@@ -199,3 +199,22 @@ task_1aabd291e2514073（opm-content-writer 数字人配置调研）首次 worker
   `agent_runs=1` 且日志 `[Recovery]` 行数 0、任务 `failure_class=None`、终态 done。该轮 worker 输出同时命中四个
   失败字面量，修前必被误判重跑。
 - 详见 `docs/tiered-degradation-config.md` 的「已修缺陷③」。
+
+## 2026-12-06 M5 第二批（修后 harness）：有效样本 5/7 → 7/7，跨批次 n=12
+
+- 跑法：`pwsh -NoProfile -File scripts\Run-M5SampleBatch.ps1 -Port 18100`；jar 重建于 2026-12-06 07:42:20
+  （SHA256 `BDB9CBE266ACCED399870C4946C41F92F4F44BE1BA48864AEAF52DB5F757FCEE`，含 75614cc 自指误报修复），
+  同批 `ControlNodeGraphActionResolutionTest` 48/0 绿；run dir `.tmp/m5-batch-20261206-074241/`。
+- 修复在批次尺度生效（同一套固定任务集 A/B）：12-05 批 5/7 有效（s3、s7 被排除，任务 metadata 带
+  `failure_class=worker_runtime_transient` / `failure_summary_readable="worker codex failed: completed"` /
+  `auto_same_worker_retry_count=1` / `recovery_stage=same_worker_retry_scheduled`，日志 `[Recovery]` 4 行）；
+  12-06 批 **7/7 有效、excluded=0、`task_recovery_jobs=0`、`[Recovery]` 0 行、`agent_runs=7`（每任务恰好 1 轮）**，
+  7 任务终态 done 且 `control_node=end` / `waiting_reason=None`，
+  `exit_code=0` + `execution_outcome=COMPLETED` + `provider_turn_status=completed`。
+- 触发条件同批复现：s3 输出含 `failed to start`，s5/s7 同时含四个失败字面量——修后不再误判，
+  且 7 个任务全部落真实 `judgment_*`（`judgment_usage_source=provider`）。
+- M5：本批 n=7 median 9.11%（min 5.22% / max 13.01%）；账本跨两批累计 n=12 real 样本，
+  逐样本中位数 **8.42%**（P25 7.20% / P75 10.31%）≤ 10% 门限，但 token 池化加权 **10.33%** 仍越门限——
+  判定开销随 worker 产出体量近似线性放大，M5 不是尺度无关量。
+- 详见 `docs/tiered-degradation-config.md` 的「M5 第二批」。本轮未推进：M1（缺配对对照组）、
+  M4（缺负类样本）、Bitable 侧 M5 口径登记。

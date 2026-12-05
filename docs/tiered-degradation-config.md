@@ -406,3 +406,83 @@ run dir `.tmp/record-only-probe-20261205-130047/`）：
 
 **对 M5 账本的影响**：m5-batch 的 s3 / s7 两个被排除样本仍是历史事实（当时确实白跑了一轮），不回收；
 但「完成轮次被误判失败」这个成因已消除，后续批次的样本不会再因这个原因被排除。
+
+### M5 第二批（修后 harness，2026-12-06）：有效样本 5/7 → 7/7，跨批次 n=12
+
+上一节留下的 blocker 是「用修好的 harness 再跑一轮 M5 批量采样，确认样本不再因『完成轮次被自指误报』被排除，
+并把真实 review 样本扩到跨批次 n≥10」。本轮把它做完。
+
+跑法与产物：
+
+```powershell
+pwsh -NoProfile -File scripts\Run-M5SampleBatch.ps1 -Port 18100
+```
+
+- jar：`target\agent-cloud-harness-0.1.0-SNAPSHOT-shaded.jar`（2026-12-06 07:42:20 重建，
+  SHA256 `BDB9CBE266ACCED399870C4946C41F92F4F44BE1BA48864AEAF52DB5F757FCEE`，含 75614cc 的自指误报修复）
+- 同批回归：`ControlNodeGraphActionResolutionTest` **48/0 绿**（修前同批用例失败 3 例）
+- run dir `.tmp/m5-batch-20261206-074241/`；批名 `m5-batch-20261206-074241`；
+  账本 `docs/m5-sample-ledger.jsonl` +7 行（append-only）
+
+#### 修复在批次尺度生效：本批 worker 输出恰好又踩进同一个坑
+
+同一套固定任务集、同一套失败字面量，修前修后直接对照：
+
+| 观测点 | 修前（12-05 批） | 修后（12-06 批） |
+|---|---|---|
+| 有效配对样本 | 5/7（s3、s7 被排除） | **7/7，excluded=0** |
+| 任务 metadata | s3/s7 带 `failure_class=worker_runtime_transient`、`failure_summary_readable="worker codex failed: completed"`、`auto_same_worker_retry_count=1`、`recovery_stage=same_worker_retry_scheduled` | **7 个任务均无上述任一字段** |
+| `task_recovery_jobs` | — | **0** |
+| harness 日志 `[Recovery]` 行 | 4 | **0** |
+| `agent_runs` | 7（s3/s7 首轮被判失败后按 fresh_session 重跑，首轮产出被丢弃） | **7（每任务恰好 1 轮）** |
+| 终态 | 7 done（s3/s7 靠重跑兜底） | **7 done，`control_node=end`，`waiting_reason=None`** |
+
+触发条件同批复现（修后仍踩坑，但不再误判）：本批 worker 输出里 s3 含 `failed to start`；
+s5、s7 同时含 `failed to start` / `thread not found` / `session expired` / `provider unavailable` 四个字面量。
+按修前检测器，这三个里至少 s3/s7 必被判失败并整轮重跑；修后 7 个任务全部一次跑完，
+`exit_code=0` / `execution_outcome=COMPLETED` / `provider_turn_status=completed` 三项 provider 权威信号齐全，
+7 个任务全部落下了真实 `judgment_*`。
+**「白跑一轮 → 样本被排除」这条链在批次尺度上断了。**
+
+#### M5 读数（本批 n=7）
+
+| 任务 | 判定 token(in/out) | 执行 token(in/cached/out) | share |
+|---|---|---|---|
+| m5-batch-s1 | 1648/322 | 24344/0/190 | 7.43% |
+| m5-batch-s2 | 1748/713 | 24343/0/204 | 9.11% |
+| m5-batch-s3 | 16566/1055 | 146488/0/10671 | 10.08% |
+| m5-batch-s4 | 11062/2573 | 195788/0/11788 | 6.16% |
+| m5-batch-s5 | 61210/1689 | 392480/0/28147 | 13.01% |
+| m5-batch-s6 | 6792/1725 | 146574/0/8095 | 5.22% |
+| m5-batch-s7 | 82850/1186 | 616367/0/64977 | 10.98% |
+
+```
+total 口径      : n=7 median=9.11%  P25=6.80%  P75=10.53%  min=5.22%  max=13.01%
+non-cached 口径 : 同上（本批执行侧 cached_input=0，两口径分母一致）
+```
+
+#### 跨批次账本（n=12，2 批）
+
+`python scripts/measure_judgment_token_share.py --ledger-summary docs/m5-sample-ledger.jsonl`
+
+| 口径 | 值 | 对 10% 门限 |
+|---|---|---|
+| 逐样本中位数 | **8.42%**（P25 7.20% / P75 10.31%） | 成立 |
+| token 加权（池化） | **10.33%**（判定 269737 / 执行 2340800；12-05 批为 10.49%） | **不成立** |
+
+两条口径必须一起报（沿用 11-27 定的纪律，禁止混算）：**逐样本中位数成立，池化加权口径仍越门限**。
+差在样本分布——大产出样本按 token 权重压过小样本：s5 执行输出 28147 token → 判定 61210 → 13.01%；
+s7 执行输出 64977 → 判定 82850 → 10.98%。
+这与上轮结论同向且更强：**判定开销随 worker 产出体量近似线性放大，M5 不是尺度无关量**。
+分级降级不能只给「是否判定」设开关，还得给**产出体量**设上限，否则在长产出上成本模型失效。
+
+**已解 blocker**：上轮 low「M5 中位数口径仍只覆盖 n=5 的单一批次」——跨两批累计 n=12 real 样本，逐样本中位数已有统计意义。
+
+#### 仍未闭环（本方向后续）
+
+- **M5 口径登记**：逐样本中位数与池化加权结论不同（8.42% vs 10.33%），口径须登记且禁止混算。
+  仓库内已登记（本节），**Bitable 侧尚未写**（需 append-only 追加，不覆盖既有内容）。
+- **M1（单位有效成本）**：需配对 A/B + bootstrap CI 下界 >10% 降本；本轮只有 record_only 单侧数据，无对照组，未推进。
+- **M4（误升级率 / 漏升级率）**：需负类样本（本轮 12 个样本全是「该判定」场景），且须分母统计，未推进。
+- **产出体量阈值**：现仅覆盖执行输出 190 ~ 64977 token、判定占比 5.22% ~ 13.01%；
+  「超过多少产出就不再让判定者介入」的阈值尚无实验支撑。
