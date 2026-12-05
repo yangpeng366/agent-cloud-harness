@@ -36,7 +36,7 @@ param(
     # Isolated checkout for the real-worker tasks. Forwarded to both legs so the
     # baseline tasks edit a disposable git worktree instead of the live worktree.
     [string]$WorkspaceRoot = '',
-    # Durable evidence ledger (docs/evidence/flaky-comparison-ledger.jsonl). The raw
+    # Durable evidence ledger (docs/evaluation/runs/flaky-comparison-ledger.jsonl). The raw
     # reports live under .tmp/ and are pruned after 7 days; the ledger is the only
     # git-tracked record of pass_rate / p50 / p95, so it is appended by default.
     [string]$LedgerPath = '',
@@ -224,7 +224,7 @@ if (-not $NoLedger) {
     . (Join-Path $PSScriptRoot 'lib\FlakyComparisonLedger.ps1')
     $repoRoot = Split-Path -Parent $PSScriptRoot
     $resolvedLedgerPath = if ([string]::IsNullOrWhiteSpace($LedgerPath)) {
-        Join-Path $repoRoot 'docs\evidence\flaky-comparison-ledger.jsonl'
+        Join-Path $repoRoot 'docs\evaluation\runs\flaky-comparison-ledger.jsonl'
     } elseif ([System.IO.Path]::IsPathRooted($LedgerPath)) {
         $LedgerPath
     } else {

@@ -109,10 +109,24 @@
 
 2026-11-29（auto-patrol，把读数固化为 git-tracked 账本 + 修一处早就变红的 smoke）：本轮按「下一步」去取 long 桶 seed 遍输出与最新 stamp 的两腿读数，发现**原始证据已全部丢失**——`.tmp/flaky-comparison/` 与 `.tmp/openeyes-ui-assertion/` 均不存在（`.tmp/` 被 gitignore，且 `Run-FlakyComparison.ps1 -Cleanup` 删 7 天前报告），三桶的 pass_rate / p50 / p95 只剩本轮之前的散文记录。三处落地：
 
-① 新增 `scripts/lib/FlakyComparisonLedger.ps1` + `docs/evidence/flaky-comparison-ledger.jsonl`：`Run-FlakyComparison.ps1` 跑完把聚合结果 upsert 进 git-tracked 账本（键 `<bucket>|<pass>|<stamp>`，新参数 `-LedgerPath/-Bucket/-PassName/-LedgerNote/-NoLedger`）。回填 7 条历史 stamp（含 long 桶 seed 20261126-200204、compare 三次 201036/202744/203934 的失败-定位-修复完整轨迹，`source=doc-backfill`）。
+① 新增 `scripts/lib/FlakyComparisonLedger.ps1` + `docs/evaluation/runs/flaky-comparison-ledger.jsonl`：`Run-FlakyComparison.ps1` 跑完把聚合结果 upsert 进 git-tracked 账本（键 `<bucket>|<pass>|<stamp>`，新参数 `-LedgerPath/-Bucket/-PassName/-LedgerNote/-NoLedger`）。回填 7 条历史 stamp（含 long 桶 seed 20261126-200204、compare 三次 201036/202744/203934 的失败-定位-修复完整轨迹，`source=doc-backfill`）。
 
 ② 新增 `scripts/Show-FlakyComparisonLedger.ps1`（只读）：`-Latest` 按 bucket/pass 取最新、`-Bucket long` 过滤、`-Json` 原始输出。当前 long 桶读数（即本轮「下一步」要求的两腿数字）：**compare 最新 stamp `20261126-203934`：diff pass_rate=1.0 / p50=5354ms / p95=7200ms；structured pass_rate=1.0 / p50=4900ms / p95=5024ms / lift=0**；seed 遍 `20261126-200204`：diff 1.0 / 2578 / 2677ms，structured 1.0 / 4159 / 4497ms。三桶两腿 pass_rate 全 1.0，lift 恒 0。
 
 ③ 修掉一处本轮发现的真实缺陷：ledger 的 `Read-FlakyComparisonLedger` 用 `return ,$array`，调用侧 `@()` 得到「单元素数组里套数组」，被当作一条记录回写后每写一次就多一层 `[[[` 嵌套（首版 7 条回填的首行已成 5 层嵌套）。改为返回扁平数组 + 读时拒绝 `[` 开头的行/缺 stamp 的记录，并加回归测试。同时 `tests/phase25_smoke.ps1` 自 11-27 像素化改造后一直红（仍用 1000 个随机字节当 PNG，`Image.FromFile` 抛 invalid input），改为 `System.Drawing` 生成真 PNG；runner 从 16 套件 / 338 通过 / 1 失败 变为 **16 套件 / 339 通过 / 0 失败**。
 
 证据口径：`pwsh -File scripts/Show-FlakyComparisonLedger.ps1 -Latest`。
+
+2026-12-05（auto-patrol，短桶 seed 遍真跑：账本首次出现 source=run 的实测记录）：按「下一步」在本机真跑一次短桶 seed 遍。环境：harness 起在 `http://localhost:18082`（`scripts/Run-HarnessWithCcx.ps1 -Port 18082`，CCX 网关 `127.0.0.1:3688` 在听；`/api/v1/health` 返回 `llm.available=true, model=codex`、`eyes_mcp.status=disabled`（本方向口径：默认 enabled=false）；目标窗口 `scripts/Start-OpenEyesBaselineTarget.ps1 -TopMost -LifetimeSeconds 2400`（hwnd 71024 / 729×599，OpenEyes `windows list` + `detect --max 20` 实测 17 个 UIA 元素）；worker 隔离在 `git clone --local` 出来的 `D:\_ach-featurun-wt-1213`（HEAD f08932d），主工作树零改动。
+
+读数（stamp `20261205-052921`，账本键 `short|seed|20261205-052921`，`source=run`；此前 7 条记录全是 `source=doc-backfill`）：
+
+- diff 腿（screenshot_diff）：pass_rate=1.0 / p50=p95=2700ms；`phase_counts={phase_2_seeded_baseline:1}`、`comparable_count=0`（首次 seeding 属预期），baseline PNG 28332B 落 `.tmp/openeyes-ui-assertion/baseline-png/short-001.png`。
+- structured 腿（openeyes_structured）：pass_rate=1.0 / p50=p95=3047ms；`phase_counts={structured_assertion:1}`，17 个元素、3 项 check 全 PASS（window_title_contains / minimum_element_count / capture_file 28329B）。
+- `pass_rate_lift=0`；**两腿 exit_code=1**，原因都不是断言失败，而是 `expected at least 1 terminal runs, got 0`。
+
+新事实（修正旧结论）：此前 2026-11 各轮的 task 停在 `waiting_human`——那是终态，故 `terminal_run_count` 能达标；本轮 CCX 在听，codex worker 真跑单轮 > 240s（`/continue` 13:29:39 起、13:33:40 才返回），超出 `Run-FlakyComparison.ps1` 默认 `-TaskPollTimeoutSec 240` 的轮询窗，于是 `MinimumTerminalRuns=1` 断言失败、腿 exit=1；而 UI assertion 照常执行并给出读数（断言在 `MinimumTerminalRuns` 断言之前跑，见 `scripts/Run-BaselineMatrixRealWorkerSmoke.ps1:374/378` vs `:424`）。结论：**腿的 exit code 不再代表断言健康度**；下一轮要比对短桶必须显式放宽轮询窗（`-TaskPollTimeoutSec 900`）或门槛（`-MinimumTerminalRuns 0 -MinimumEvaluatedRuns 0`），否则 compare 遍拿不到 `phase_2_5_real_comparison` 样本。
+
+账本落盘路径本轮一并修正：原在 `docs/evidence/`，而 `DocsStructureContractTest` 的 `ALLOWED_TOPIC_DIRS = {tasks, runs, archive}` 不含 `evidence` → 移到 `docs/evaluation/runs/flaky-comparison-ledger.jsonl`（runs 本就是本仓允许的 evidence 聚合面），同步 5 处引用（runner / 只读查看脚本 / ledger lib / 合同测试 / 设计文档），并在 `docs/evaluation/runs/README.md` 补「FEAT-05 Flaky Comparison Ledger」聚合入口。`scripts/Run-DocsIndexAudit.ps1` 实测 violations=[]；合同测试 `Test-FlakyComparisonLedger` 53/0、`Test-RunFlakyComparison` 42/0。
+
+另记两条口径修正，供下轮直接用：① OpenEyes MCP 现为 **24 个 tool**（Bitable 描述里的「13 tool」已过期；openeyes 仓 commit `f9da145` 已把 13/15/19 更正为 24），且 `eyes-mcp.exe` 已在 PATH，HW-13 的 precheck 与 FEAT-04 的 worker tool 可直接对 MCP 面验证；② `eyes detect --window <hwnd> --max 20 --json` 对目标窗口稳定给出 17 个 UIA 元素，structured 腿的 `minimum_element_count` 断言可设得比 1 更严而不误报。

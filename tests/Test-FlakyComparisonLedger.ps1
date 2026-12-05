@@ -162,7 +162,7 @@ try {
     Assert-Eq '-' $dashRow[0].diff_rate 'format: null rate renders dash'
 
     # --- tracked ledger in the repo must stay parseable ---------------------
-    $trackedLedger = Join-Path $repoRoot 'docs\evidence\flaky-comparison-ledger.jsonl'
+    $trackedLedger = Join-Path $repoRoot 'docs\evaluation\runs\flaky-comparison-ledger.jsonl'
     if (Test-Path -LiteralPath $trackedLedger) {
         $tracked = @(Read-FlakyComparisonLedger -Path $trackedLedger)
         Assert-True ($tracked.Count -ge 1) 'tracked ledger: at least one backfilled record'

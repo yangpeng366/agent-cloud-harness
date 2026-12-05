@@ -1,7 +1,7 @@
 # Show-FlakyComparisonLedger.ps1
 #
 # Read-only view over the durable FEAT-05 flaky comparison ledger
-# (docs/evidence/flaky-comparison-ledger.jsonl).
+# (docs/evaluation/runs/flaky-comparison-ledger.jsonl).
 #
 # The raw per-run reports live in .tmp/flaky-comparison/ and are pruned after 7 days;
 # the ledger keeps the aggregated pass_rate / p50 / p95 per leg so the numbers stay
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\FlakyComparisonLedger.ps1')
 
 if ([string]::IsNullOrWhiteSpace($LedgerPath)) {
-    $LedgerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs\evidence\flaky-comparison-ledger.jsonl'
+    $LedgerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'docs\evaluation\runs\flaky-comparison-ledger.jsonl'
 }
 elseif (-not [System.IO.Path]::IsPathRooted($LedgerPath)) {
     $LedgerPath = Join-Path (Split-Path -Parent $PSScriptRoot) $LedgerPath

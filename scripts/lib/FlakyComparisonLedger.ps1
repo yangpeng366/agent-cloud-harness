@@ -7,7 +7,7 @@
 # gitignored and pruned after 7 days, so every measured pass_rate / p50 / p95 for the
 # short / medium / long buckets disappeared from disk within a week and survived only
 # as prose in docs/INITIATIVES/FEAT-05.md. This ledger appends one compact JSON line per
-# (stamp, bucket, pass) into docs/evidence/flaky-comparison-ledger.jsonl so the numbers
+# (stamp, bucket, pass) into docs/evaluation/runs/flaky-comparison-ledger.jsonl so the numbers
 # stay queryable and diffable.
 #
 # Contract:

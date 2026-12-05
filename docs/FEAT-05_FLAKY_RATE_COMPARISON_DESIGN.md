@@ -61,7 +61,7 @@ pwsh -File scripts/Run-BaselineMatrixRealWorkerSmoke.ps1
 `
 
 **持久化账本（git-tracked）**：`Run-FlakyComparison.ps1` 跑完会把聚合结果 upsert 进
-`docs/evidence/flaky-comparison-ledger.jsonl`（一行一个 JSON 对象，键 `<bucket>|<pass>|<stamp>`）。
+`docs/evaluation/runs/flaky-comparison-ledger.jsonl`（一行一个 JSON 对象，键 `<bucket>|<pass>|<stamp>`）。
 参数：`-NoLedger` 关闭、`-PassName seed|compare` 标注遍次、`-LedgerNote` 记口径备注。
 
 为什么：三桶的 pass_rate / p50 / p95 曾只以散文形式存在于 `docs/INITIATIVES/FEAT-05.md`，
