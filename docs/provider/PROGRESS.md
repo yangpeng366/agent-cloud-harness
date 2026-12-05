@@ -179,3 +179,23 @@ task_1aabd291e2514073（opm-content-writer 数字人配置调研）首次 worker
 - S2：ControlNodeGraph.maybeEscalateSmallTierPartiallyDone。small-tier worker 产出 partially_done + 有 ready strong-tier -> escalate -> advisory handoff。strong-tier 不升级，handoff_depth 上限防递归。AdvisoryHandoffTest +4（escalate / done 不升级 / strong 不升级 / done status 不升级）。
 - focused 回归 125/0（AdvisoryHandoffTest 10、ControlNodeGraphActionResolutionTest 43、WorkerRouterRouteTraceTest 36、ControlNodeGraphOrchestrationFlowTest 17、GoalProgressAutoUpdateTest 11、DecisionRationaleCompositionTest 5、WorkerBudgetExhaustedRecoveryTest 3）。
 - S3/S4（真机复跑：codex-free 先跑 -> partially_done -> 升级 codex）待续。
+
+## 2026-12-05 完成轮次被自指误报判失败（worker 自由文本扫失败字面量）
+
+- 症状：codex app-server 轮次 `status=completed exitCode=0` 却被控制面判成 `worker_runtime_transient` 并**整轮重跑**；
+  日志摘要却是无意义的 `worker codex failed: completed`。2026-12-05 M5 批次里 7 个任务有 2 个命中，
+  白烧 440873 / 596873 token。
+- 根因：`ControlNodeGraph.successfulCurrentRound` 拿 **worker 的自由文本输出** 去匹配 `failed to start` /
+  `thread not found` / `session expired` / `provider unavailable` 等失败字面量。worker 是编码 agent，读了本仓
+  MEMORY.md / docs 后引用了本仓自己的排障记录，**worker 引用了检测器自己要找的字符串**。
+  另有三处联动：`provider_turn_status=completed` 被当失败摘要源；`looksLikeEmptyOutputFailure` 只看白名单外的
+  `output_text` 而恒真；`latest_worker_metadata` 白名单缺 `exit_code` / `execution_outcome`，provider 侧信号到不了决策点。
+- 修法：新增 `providerSideSuccessSignal`（provider 侧权威成功：执行状态成功 + 无 provider 错误 + exit_code=0 +
+  outcome=COMPLETED + turn_status 成功），命中时自由文本不再参与成功判定；`provider_turn_status` 只在表示失败时
+  才作失败摘要源；白名单补 `exit_code` / `execution_outcome`。provider 真失败路径完全不变。
+- 回归：`ControlNodeGraphActionResolutionTest` +5 例（48/0），红/绿已实测（修前源码上失败 3 例）。
+- 端到端：`scripts/Run-RecordOnlyProbe.ps1` + `scripts/verify_record_only_probe.py`（只读校验器），pin codex-openai 的
+  record_only 单任务实测 4/4 PASS：initialize 拿到响应、token_usage=487404>0、judgment 13266/353 + 13136/4805、
+  `agent_runs=1` 且日志 `[Recovery]` 行数 0、任务 `failure_class=None`、终态 done。该轮 worker 输出同时命中四个
+  失败字面量，修前必被误判重跑。
+- 详见 `docs/tiered-degradation-config.md` 的「已修缺陷③」。

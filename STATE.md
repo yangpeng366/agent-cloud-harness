@@ -939,3 +939,22 @@ elease | 维持 | docs/release/README.md | 本轮未触及 |
 - decision.enabled 仍 false；balanced labeling runbook 留维护者入口（TN>0 + uncertainty band 人工覆核后才能议 active routing）。
 - blocker：high=无；medium=orchestrator `[SUGGEST-RETIRE]` 4 轮因单引号未命中正则，本轮改双引号；如本轮仍未触发 [retire-state]，需维护者手动介入；low=平衡标注仍无 TN + TYPESAFE_API_KEY 给 auto-deploy 用待拍板 + M-stage M1+M2+M3+M4 旁路全部入 master 但 hook 默认 null = no-op，待维护者放行后才入 multi-turn 真实落点。
 - 下一步：(1) 等 orchestrator L574 正则命中后，Bitable 「巡检间隔(分钟)」= 0 + state JSON `lastMode=RETIRED` 自动落，下一轮 skip-zero-interval 跳过；(2) 维护者如有需要可随时恢复巡检（按 RETIRE → 待命 → 重新激活）。
+
+## 2026-12-05 巡检写回（B 向：完成轮次自指误报已修 + record_only 单任务端到端验收）
+
+- 本轮结论：上一轮定位的「完成轮次被自指误报判失败」已定位到源码并修复，根因是 `ControlNodeGraph.successfulCurrentRound`
+  拿 worker 的**自由文本**去扫失败字面量；worker 读了本仓 MEMORY.md / docs 后引用了本仓排障记录里的
+  「failed to start codex app-server: Stream Closed」，完成的轮次被判 transient 失败并整轮重跑（白烧 token）。
+- 改动：`src/main/java/com/agentcloud/engine/ControlNodeGraph.java` 新增 `providerSideSuccessSignal` / `providerTurnFailureText`，
+  改 `successfulCurrentRound` / `classifyFailureClass` / `plannerDelegationInvalidReason` / `resolveRecoveryFailureText`，
+  `latest_worker_metadata` 白名单补 `exit_code` / `execution_outcome`。provider 真失败路径不变。
+- 回归：`ControlNodeGraphActionResolutionTest` +5 例 → 48/0；红/绿已实测（同一批用例跑在修前源码上失败 3 例）。
+- 端到端：新脚本 `scripts/Run-RecordOnlyProbe.ps1`（隔离实例 + 1 个 pin worker 的短任务）与只读校验器
+  `scripts/verify_record_only_probe.py`。pin `codex-openai` 的 record_only 单任务实测 **4/4 PASS**：initialize 拿到响应、
+  token_usage=487404>0、judgment 13266/353 + 13136/4805（source=provider）、`agent_runs=1` 且日志 `[Recovery]` 行数 0、
+  `failure_class=None`、终态 `done`。该轮 worker 输出同时命中四个失败字面量，修前必被误判重跑。
+- 写回：`docs/tiered-degradation-config.md`（新增「已修缺陷③」）、`docs/provider/PROGRESS.md`（新增 2026-12-05 段）。
+- blocker：high=无；medium=M5 样本账本里 m5-batch 的 s3/s7 两个被排除样本是历史事实、不回收，但成因已消除；
+  low=M5 中位数口径仍只覆盖 n=5 的单一批次，跨批次代表性不足。
+- 下一步：用修好的 harness 再跑一轮 M5 批量采样（`scripts/Run-M5SampleBatch.ps1`），确认样本不再因「完成轮次被误判失败」
+  被排除，并扩充真实 review 样本到跨批次 n≥10，使中位数口径具备统计意义。

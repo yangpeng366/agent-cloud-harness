@@ -267,3 +267,142 @@ codex app-server --listen stdio:// -c model_provider=OpenAI -c model=gpt-5.4 < i
 **尚未闭环**：端到端 record_only 任务重跑（重建 jar + 真实 review model + 落 `judgment_*`）本轮未做；
 另外 `harness5.db` 里"round 已完成却按失败走 recovery handoff"的现象（12:54:29 轮次 completed，12:54:39 却判
 `Worker round failed with transient runtime/provider error`）仍是未解释项，下一轮要用 run metadata + merge 逻辑定位。
+
+### M5 批量采样（2026-12-05）：真实样本 n=1 → n=5，median 7.72%（门限 10%）
+
+上一节的 blocker 是「M5 有效样本只有 n=1，中位数没有统计意义」。本轮补齐采样能力并实跑：
+新增 `scripts/Run-M5SampleBatch.ps1`（起隔离实例 → 建一批产出体量递增的任务 → 等终态 → 汇两口径 → 落账本）；
+聚合脚本新增 `--ledger / --sample-kind / --batch / --ledger-summary`，样本按 kind 分组，
+stub 样本的 usage 是常数，**永不混入中位数**（`--sample-kind` 由调用方声明，脚本对 `stub` review model 强制打标）。
+
+采样口径：`record_only`（`policy_version=m5-batch-20261205`）+ **真实 review model**（`OPENAI_REVIEW_MODEL=codex`，ccx 中转），
+worker = codex（app-server 通道），任务 `write_scope=none` / `task_type=chat` / `priority=low`，
+产出体量从「一句话」递增到「25 行代码 + 两句解释」。
+
+| 任务 | 判定 token(in/out) | 执行 token(in/cached/out) | share(total) | share(non-cached) | 备注 |
+|---|---|---|---|---|---|
+| m5-batch-s1 | 1650/319 | 24344/0/20 | 7.48% | 7.48% | 一句话 |
+| m5-batch-s2 | 1938/704 | 24343/0/254 | 9.70% | 9.70% | 三句话 |
+| m5-batch-s3 | 0/0 | 393607/0/47266 | n/a | n/a | **被排除**：完成轮次被误判失败，白跑一轮 |
+| m5-batch-s4 | 3760/1918 | 73143/0/8563 | 6.50% | 6.50% | 约 120 词 |
+| m5-batch-s5 | 42842/2999 | 244924/0/26143 | 14.46% | 14.46% | 约 400 词三节 |
+| m5-batch-s6 | 17073/5395 | 244689/0/23921 | 7.72% | 7.72% | 25 行代码 |
+| m5-batch-s7 | 0/0 | 541846/0/55027 | n/a | n/a | **被排除**：同上 |
+
+```
+total 口径      : n=5 median=7.72%  P25=7.48%  P75=9.70%  min=6.50%  max=14.46%
+non-cached 口径 : n=5 median=7.72%  P25=7.48%  P75=9.70%  min=6.50%  max=14.46%
+```
+
+本批两口径**完全相同**——执行侧 `cached_input_tokens=0`，两口径分母一致。
+（11-27 那条 6.27% / 84.86% 的巨大落差来自旧 lane 的 30720 cached input，不是判定开销本身；见下条口径修正。）
+
+三条可下结论的判断：
+
+1. **中位数成立、最坏情况不成立**：median 7.72% ≤ 10% 门限，但 P75=9.70% 已贴门限、max=14.46% 越门限。
+   只能写「中位数口径成立」，不能写「M5 ≤ 10% 已验证」。
+2. **占比随产出体量上升，M5 不是尺度无关量**：判定 prompt 携带 worker 产出（mounted context），产出越大判定越贵。
+   s1（worker 输出 20 token）判定 1969 → 7.48%；s5（worker 输出 26143 token）判定 45841 → 14.46%。
+   即产出超过某体量后，判定开销本身就压过 10%——分级降级方案必须给**产出体量**设上限，而不只是给「是否判定」设开关。
+3. **被排除的 2 个样本不是「没记账」，是「轮次白跑」**：两轮 `execution_status=completed` / `provider_turn_status=completed` /
+   `exit_code=0` / `run.completed`，却被判 `worker_runtime_transient` 并**重跑了一整轮**
+   （125.6s / 440873 token 与 194.6s / 596873 token）；重跑走规则分支（recoveryDirective），按设计不写 `judgment_*`，
+   于是样本被排除。也就是说 7 个任务里有 2 个（29%）的 token 是纯浪费。
+
+**根因（本轮定位到源码级，实证）**：`ControlNodeGraph.successfulCurrentRound` 用
+`looksLikeTransientWorkerRuntimeFailure(currentOutput)` 判定失败，而 `currentOutput` 是 **worker 的自由文本输出**；
+该谓词匹配 `failed to start` / `session expired` / `thread not found` / `provider unavailable` 等字面量。
+本批两个被排除任务的输出里恰好出现 `failed to start`——实证：worker 是编码 agent，读了本仓 `MEMORY.md` 与 docs，
+引用了本仓自己的排障记录 "failed to start codex app-server: Stream Closed"，
+于是 **worker 引用了检测器自己要找的字符串**，完成的轮次被判失败并触发同 worker 重跑（自指误报）。
+逐条核对：7 个任务的 `last_message.md` 中只有 s3/s7 命中 `failed to start`，其余 5 个零命中，与被排除集合完全一致。
+这也解释了 11-28 记录的「round 已完成却按失败走 recovery handoff」未解释项——它不是偶发，是自指误报。
+
+**修法方向（下一轮）**：失败判定只读 provider 侧字段（`provider_error` / `execution_outcome` / `exit_code`），不扫模型自由文本；
+至少在 `execution_status=completed 且 exit_code=0` 时，不得因输出文本命中字面量而触发重跑。
+
+**样本账本**：`docs/m5-sample-ledger.jsonl`（append-only，一行一个配对样本，带 `batch` / `sample_kind`）。
+`python scripts/measure_judgment_token_share.py --ledger-summary docs/m5-sample-ledger.jsonl` 按 kind 汇总跨轮次中位数。
+
+**复现**：
+
+```
+pwsh -NoProfile -File scripts\Run-M5SampleBatch.ps1 -Port 18099
+```
+
+### 已修缺陷③：完成轮次被自指误报判失败，整轮重跑白烧 token（2026-12-05）
+
+上一节那个「修法方向」本轮已落地。**缺陷**：失败判定扫描 worker 的自由文本输出，worker 引用了
+本仓排障记录里的失败字面量时，完成的轮次被判 transient 失败并整轮重跑。
+
+**根因（源码级，四处联动）**：
+
+1. `ControlNodeGraph.successfulCurrentRound`（修复前 L4349）用 `looksLikeTransientWorkerRuntimeFailure(currentOutput)`
+   判定失败，而 `currentOutput` 是 **worker 的自由文本**；该谓词匹配 `failed to start` / `thread not found` /
+   `session expired` / `provider unavailable` 等字面量。
+2. `plannerOutputRecoveryReason`（L1764）继承该判定，并因输出超长返回 `oversized_runtime_failure_output`，
+   于是 `maybePlanFailureRecovery`（L3662）的「三种情况都为假则不恢复」守卫不成立，恢复流程被触发。
+3. `resolveRecoveryFailureText`（L3906）把 `provider_turn_status` 当失败摘要来源。成功轮的 `provider_turn_status`
+   是 `completed`，于是拼出无意义摘要 `worker codex failed: completed`。
+4. `classifyFailureClass`（L3933）的 `looksLikeEmptyOutputFailure` 只看 `latest_worker_metadata` 白名单内的
+   `output_text` / `artifact_content` / `tool_summary`，而这三个键都不在白名单里（白名单见 L3457 `selectLatestWorkerMetadata`），
+   于是谓词恒真，失败类别被误归为 `worker_runtime_transient` → 同 worker 重跑。
+
+**修法（provider 侧权威信号优先，自由文本不再参与成功判定）**：
+
+| 落点 | 改动 |
+|---|---|
+| `ControlNodeGraph.providerSideSuccessSignal`（L4408，新增） | provider 侧权威成功信号：`execution_status` 为成功态 + 无 `provider_error` / `provider_failure_class` + `exit_code` 为 0（或缺省）+ `execution_outcome` 为 `COMPLETED*` + `provider_turn_status` 为成功态 |
+| `ControlNodeGraph.successfulCurrentRound`（L4376） | 命中权威成功信号时，自由文本不参与失败判定；仍保留「本地工作区访问拒绝」的例外 |
+| `ControlNodeGraph.providerTurnFailureText`（L3938，新增） | `provider_turn_status` 只在表示失败（failed/error/timeout/timed_out/cancelled/interrupted/partial_timeout/aborted）时才作失败摘要来源 |
+| `ControlNodeGraph.classifyFailureClass`（L3973） | `looksLikeEmptyOutputFailure` 不再对 provider 侧成功的轮次生效 |
+| `ControlNodeGraph.plannerDelegationInvalidReason`（L1837） | `oversized_runtime_failure_output` 自由文本拒绝不再对 provider 侧成功的轮次生效 |
+| `ControlNodeGraph.selectLatestWorkerMetadata`（L3511-3512） | 白名单补 `execution_outcome` / `exit_code`，让 provider 侧信号真的能到决策点 |
+
+**不改变的**：provider 真失败时（`execution_status` 为 failed/timeout/partial_timeout，或带 `provider_error` /
+`provider_failure_class`，或 `exit_code` 非 0），原判定路径完全不变，自由文本扫描仍然生效。
+
+**回归保护**：`ControlNodeGraphActionResolutionTest` 新增 5 例（48/0 绿）：
+
+- `successfulCurrentRoundIgnoresSelfReferentialFailureLiteralWhenProviderSucceeded`
+- `successfulCurrentRoundStillFailsWhenProviderSignalsFailure`
+- `successfulCurrentRoundKeepsTextScanWhenExitCodeNonZero`
+- `resolveRecoveryFailureTextIgnoresCompletedTurnStatus`
+- `classifyFailureClassDoesNotLabelProviderSucceededRoundAsTransient`
+
+红/绿已实测：把这 5 例跑在 HEAD（修前）源码上，**失败 3 例**（自指误报、空输出误归 transient、completed 摘要）；
+跑在修复后源码上 48/0 全绿。
+
+#### 端到端验收（2026-12-05，pin codex-openai 的 record_only 单任务）
+
+新脚本 `scripts/Run-RecordOnlyProbe.ps1`（起隔离实例 → 建 1 个 pin 指定 worker 的短任务 → 等终态 → 校验）：
+
+```powershell
+pwsh -NoProfile -File scripts\Run-RecordOnlyProbe.ps1 -Port 18098 -Worker codex-openai
+```
+
+校验器 `scripts/verify_record_only_probe.py`（只读）判四个验收点：initialize 不超时 / `token_usage > 0` /
+有 `judgment_*` / completed 轮未被判 failed。
+
+默认 prompt 故意让 worker 复述本仓排障记录里的「failed to start codex app-server: Stream Closed」，
+即复现自指误报的触发条件；修复失效则第 4 项即 FAIL。
+
+实跑结果（jar：`.tmp/runtime-jars/agent-cloud-harness-0.1.0-SNAPSHOT-shaded-port18098-20261205-130047.jar`，
+SHA256 `BDBC9BE266ACCED399870C4946C41F92F4F44BE1BA48864AEAF52DB5F757FCEE`；
+run dir `.tmp/record-only-probe-20261205-130047/`）：
+
+| 验收点 | 实测 |
+|---|---|
+| 路由 | `selected by task-pinned worker: taskType=chat, worker=codex-openai`（两轮调度均是该 lane） |
+| initialize 不超时 | `events.jsonl` 中 `initialize_sent=True initialize_answered=True`；app-server 轮次 `status=completed exitCode=0 durationMs=92787` |
+| token_usage > 0 | 执行侧 `total=487404`（input=466424 / cached_input=0 / output=20980），app-server 自报 |
+| 有 judgment_* | execution 13266/353、completion 13136/4805，`judgment_usage_source=provider`（真实判定，非 0 冒充） |
+| completed 轮未被判 failed | `agent_runs=1`（无重跑）；日志 `[Recovery]` 行数 **0**；任务 `failure_class=None`、`auto_same_worker_retry_count=None`、`planner_delegation_gate=accepted`；任务终态 `done` |
+
+这一轮的 worker 输出 40096 字，**同时命中四个失败字面量**（`failed to start` / `thread not found` /
+`session expired` / `provider unavailable`），修前必被判失败并重跑，修后一次跑完——即自指误报在真实链路上已消除。
+
+本任务 M5 比值（total 口径）：判定 31560 /（31560 + 487404）= **6.10%**，≤ 10% 门限。
+
+**对 M5 账本的影响**：m5-batch 的 s3 / s7 两个被排除样本仍是历史事实（当时确实白跑了一轮），不回收；
+但「完成轮次被误判失败」这个成因已消除，后续批次的样本不会再因这个原因被排除。

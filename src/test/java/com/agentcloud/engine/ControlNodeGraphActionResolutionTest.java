@@ -425,6 +425,123 @@ class ControlNodeGraphActionResolutionTest {
         assertTrue(!summary.contains("thread not found"));
     }
 
+    /**
+     * 2026-12-05 M5 批次实测的自指误报：worker 读了本仓 MEMORY.md / docs 并引用
+     * 「failed to start codex app-server: Stream Closed」这类排障记录，完成的轮次被判 transient 失败，
+     * 整轮重跑白烧 token。provider 侧已权威成功时，自由文本不得推翻成功判定。
+     */
+    @Test
+    void successfulCurrentRoundIgnoresSelfReferentialFailureLiteralWhenProviderSucceeded() throws Exception {
+        ControlNodeGraph graph = new ControlNodeGraph(
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null
+        );
+        Method method = ControlNodeGraph.class.getDeclaredMethod(
+            "successfulCurrentRound", Task.class, Map.class, String.class);
+        method.setAccessible(true);
+
+        String selfReferentialOutput = """
+            本仓排障记录摘要：failed to start codex app-server: Stream Closed 的根因与修法。
+            """;
+
+        Map<String, Object> completedRound = Map.of(
+            "execution_status", "completed",
+            "execution_outcome", "COMPLETED",
+            "provider_turn_status", "completed",
+            "exit_code", 0,
+            "selected_worker", "codex"
+        );
+
+        assertTrue((boolean) method.invoke(graph, null, completedRound, selfReferentialOutput),
+            "provider 侧成功（completed / exit_code=0）时，自由文本命中失败字面量不得推翻成功判定");
+    }
+
+    @Test
+    void successfulCurrentRoundStillFailsWhenProviderSignalsFailure() throws Exception {
+        ControlNodeGraph graph = new ControlNodeGraph(
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null
+        );
+        Method method = ControlNodeGraph.class.getDeclaredMethod(
+            "successfulCurrentRound", Task.class, Map.class, String.class);
+        method.setAccessible(true);
+
+        Map<String, Object> failedRound = Map.of(
+            "execution_status", "failed",
+            "provider_turn_status", "failed",
+            "provider_error", "failed to start codex app-server: Stream Closed",
+            "exit_code", 1,
+            "selected_worker", "codex"
+        );
+
+        assertFalse((boolean) method.invoke(graph, null, failedRound, "failed to start codex app-server"),
+            "provider 侧报失败时，仍须判为失败（不得过度抑制）");
+    }
+
+    @Test
+    void successfulCurrentRoundKeepsTextScanWhenExitCodeNonZero() throws Exception {
+        ControlNodeGraph graph = new ControlNodeGraph(
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null
+        );
+        Method method = ControlNodeGraph.class.getDeclaredMethod(
+            "successfulCurrentRound", Task.class, Map.class, String.class);
+        method.setAccessible(true);
+
+        Map<String, Object> nonZeroExitRound = Map.of(
+            "execution_status", "completed",
+            "provider_turn_status", "completed",
+            "exit_code", 1,
+            "selected_worker", "codex"
+        );
+
+        assertFalse((boolean) method.invoke(graph, null, nonZeroExitRound, "failed to start codex app-server"),
+            "exit_code 非 0 时不得视为 provider 侧权威成功，自由文本扫描仍生效");
+    }
+
+    @Test
+    void resolveRecoveryFailureTextIgnoresCompletedTurnStatus() throws Exception {
+        ControlNodeGraph graph = new ControlNodeGraph(
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null
+        );
+        Method method = ControlNodeGraph.class.getDeclaredMethod("resolveRecoveryFailureText", Map.class, String.class);
+        method.setAccessible(true);
+
+        String summary = (String) method.invoke(graph, Map.of(
+            "selected_worker", "codex",
+            "execution_status", "completed",
+            "provider_turn_status", "completed"
+        ), "worker output");
+
+        assertFalse(summary.contains("failed: completed"),
+            "provider_turn_status=completed 不得当作失败摘要来源");
+    }
+
+    @Test
+    void classifyFailureClassDoesNotLabelProviderSucceededRoundAsTransient() throws Exception {
+        ControlNodeGraph graph = new ControlNodeGraph(
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null
+        );
+        Method method = ControlNodeGraph.class.getDeclaredMethod(
+            "classifyFailureClass", Task.class, Map.class, String.class);
+        method.setAccessible(true);
+
+        Map<String, Object> completedRound = Map.of(
+            "execution_status", "completed",
+            "execution_outcome", "COMPLETED",
+            "provider_turn_status", "completed",
+            "exit_code", 0,
+            "selected_worker", "codex"
+        );
+
+        String failureClass = (String) method.invoke(graph, null, completedRound, "worker codex failed: completed");
+
+        assertFalse("worker_runtime_transient".equals(failureClass),
+            "provider 侧成功的轮次不得因空输出误判而被归为 worker_runtime_transient");
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     void reopenCandidatePathsConsumesCapsuleRefsBeforeHandleFallback() throws Exception {

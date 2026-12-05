@@ -34,6 +34,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
 
 def percentile(values, q):
@@ -230,6 +231,82 @@ def render_markdown(samples, summary):
     return "\n".join(lines)
 
 
+def append_ledger(ledger_path, samples, sample_kind, batch):
+    """把配对成功的样本追加进 git 跟踪的账本（append-only，一行一个样本）。
+    只写配对成功的样本（判定侧与执行侧都有 token），因为只有这些进中位数；
+    被排除的任务不进账本，避免噪声行淹没真实样本。
+    sample_kind 由调用方声明：真实 review model 记 real，stub 记 stub；
+    stub 的 usage 是常数、不得混入中位数，但必须留痕可筛除。
+    """
+    written = 0
+    recorded_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    with open(ledger_path, "a", encoding="utf-8") as handle:
+        for s in samples:
+            if s.get("judgment_token_share_total") is None:
+                continue
+            worker = s.get("worker") or {}
+            row = {
+                "recorded_at": recorded_at,
+                "batch": batch,
+                "sample_kind": sample_kind,
+                "db": s["db"],
+                "task_id": s["task_id"],
+                "task_title": s["task_title"],
+                "judgment_total_tokens": s["judgment_total_tokens"],
+                "worker_total_tokens": worker.get("total_tokens"),
+                "worker_input_tokens": worker.get("input_tokens"),
+                "worker_cached_input_tokens": worker.get("cached_input_tokens"),
+                "worker_output_tokens": worker.get("output_tokens"),
+                "judgment_token_share_total": s["judgment_token_share_total"],
+                "judgment_token_share_non_cached": s["judgment_token_share_non_cached"],
+            }
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            written += 1
+    return written
+
+
+def summarize_ledger(ledger_path):
+    """从 git 跟踪的账本汇总跨轮次 M5 样本（按 sample_kind 分组）。
+    分组是必须的：stub 样本的 usage 是常数，混进真实样本的中位数会直接毁掉结论；
+    故按 kind 分开报，调用方自己挑 kind=real 的那一组。
+    """
+    rows = []
+    with open(ledger_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    groups = {}
+    for row in rows:
+        kind = row.get("sample_kind") or "unspecified"
+        groups.setdefault(kind, []).append(row)
+    out = {}
+    for kind, group in sorted(groups.items()):
+        total = [r.get("judgment_token_share_total") for r in group
+                 if r.get("judgment_token_share_total") is not None]
+        non_cached = [r.get("judgment_token_share_non_cached") for r in group
+                      if r.get("judgment_token_share_non_cached") is not None]
+        out[kind] = {
+            "samples": len(group),
+            "batches": sorted({r.get("batch") for r in group}),
+            "basis_total": {
+                "median": round(percentile(total, 0.5), 5) if total else None,
+                "p25": round(percentile(total, 0.25), 5) if total else None,
+                "p75": round(percentile(total, 0.75), 5) if total else None,
+            },
+            "basis_non_cached": {
+                "median": round(percentile(non_cached, 0.5), 5) if non_cached else None,
+                "p25": round(percentile(non_cached, 0.25), 5) if non_cached else None,
+                "p75": round(percentile(non_cached, 0.75), 5) if non_cached else None,
+            },
+        }
+    return {"ledger": ledger_path, "rows": len(rows), "by_kind": out}
+
+
 def main(argv):
     # 本机 Python 的 stdout 默认 gbk，而控制台代码页为 65001(UTF-8)，中文 notes 会输出成乱码；
     # 统一按 UTF-8 输出（管道/重定向场景同样成立）。
@@ -245,9 +322,18 @@ def main(argv):
     parser.add_argument("--db-dir", help="目录，按 harness*.db 展开")
     parser.add_argument("--pretty", action="store_true", help="缩进 JSON")
     parser.add_argument("--markdown", action="store_true", help="额外输出 markdown 表")
+    parser.add_argument("--ledger", help="把配对成功的样本追加进该 jsonl 账本（append-only）")
+    parser.add_argument("--sample-kind", default="unspecified",
+                        help="样本类型标签：real / stub（stub 的 usage 是常数，不得混入中位数）")
+    parser.add_argument("--batch", default="", help="批次标识，写入账本行")
+    parser.add_argument("--ledger-summary", help="只汇总该 jsonl 账本（跨轮次样本），不读库")
     args = parser.parse_args(argv)
 
     db_paths = list(args.db)
+    if args.ledger_summary:
+        # 只汇总账本（跨轮次样本），不读任何库。
+        print(json.dumps(summarize_ledger(args.ledger_summary), ensure_ascii=False, indent=2))
+        return 0
     if args.db_dir:
         db_paths.extend(sorted(glob.glob(os.path.join(args.db_dir, "harness*.db"))))
     db_paths = [p for p in db_paths if os.path.isfile(p)]
@@ -256,20 +342,32 @@ def main(argv):
         return 2
 
     samples = []
-    try:
-        for path in db_paths:
+    skipped_dbs = []
+    for path in db_paths:
+        try:
             samples.extend(collect_task_samples(path))
-    except sqlite3.Error as exc:
-        sys.stderr.write("failed to read db: %s\n" % exc)
+        except sqlite3.Error as exc:
+            # 一个坏文件（如 0 字节占位）不应让整次汇总失败：跳过并留痕。
+            skipped_dbs.append({"db": os.path.basename(path), "reason": str(exc)})
+            sys.stderr.write("skip unreadable db: %s (%s)\n" % (os.path.basename(path), exc))
+    if not samples and skipped_dbs:
+        sys.stderr.write("no readable db found\n")
         return 1
 
     summary = summarize(samples)
-    envelope = {"dbs": [os.path.basename(p) for p in db_paths], "summary": summary, "samples": samples}
+    envelope = {"dbs": [os.path.basename(p) for p in db_paths], "skipped_dbs": skipped_dbs,
+                "summary": summary, "samples": samples}
     indent = 2 if args.pretty else None
     print(json.dumps(envelope, ensure_ascii=False, indent=indent))
     if args.markdown:
         print()
         print(render_markdown(samples, summary))
+    if args.ledger:
+        batch = args.batch or (os.path.basename(os.path.dirname(db_paths[0])) or "batch")
+        written = append_ledger(args.ledger, samples, args.sample_kind, batch)
+        print()
+        print("ledger: appended %d paired sample(s) to %s (batch=%s kind=%s)"
+              % (written, args.ledger, batch, args.sample_kind))
     return 0
 
 

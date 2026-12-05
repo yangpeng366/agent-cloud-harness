@@ -1834,7 +1834,8 @@ public class ControlNodeGraph {
         if (compactOutput == null) {
             return "missing_delegation_output";
         }
-        if (compactOutput.length() > PLANNER_DELEGATION_OUTPUT_LIMIT
+        if (!providerSideSuccessSignal(latestWorkerMetadata)
+            && compactOutput.length() > PLANNER_DELEGATION_OUTPUT_LIMIT
             && looksLikeTransientWorkerRuntimeFailure(compactOutput)) {
             return "oversized_runtime_failure_output";
         }
@@ -3507,6 +3508,8 @@ public class ControlNodeGraph {
         copyMetadataKey(source, selected, "execution_duration_ms");
         copyMetadataKey(source, selected, "duration_ms");
         copyMetadataKey(source, selected, "execution_status");
+        copyMetadataKey(source, selected, "execution_outcome");
+        copyMetadataKey(source, selected, "exit_code");
         copyMetadataKey(source, selected, "failure_summary_readable");
         copyMetadataKey(source, selected, "tool_invocation_id");
         copyMetadataKey(source, selected, "tool_invocation_ids");
@@ -3910,7 +3913,7 @@ public class ControlNodeGraph {
         String providerRaw = firstNonBlank(
             metadataString(latestWorkerMetadata, "provider_error"),
             metadataString(latestWorkerMetadata, "provider_failure_reason"),
-            metadataString(latestWorkerMetadata, "provider_turn_status")
+            providerTurnFailureText(latestWorkerMetadata)
         );
         if (providerRaw != null) {
             return sanitizeStructuredProviderFailureSummary(worker, providerRaw);
@@ -3925,6 +3928,22 @@ public class ControlNodeGraph {
             "worker execution failed"
         );
         return sanitizeReadableFailureSummary(worker, raw);
+    }
+
+    /**
+     * provider_turn_status 只有在表示失败时才可当作失败摘要来源。
+     * 成功轮的 provider_turn_status 是 "completed"，当作失败源会拼出「worker X failed: completed」
+     * 这种无意义摘要（2026-12-05 实测），并把失败类别误归为 transient。
+     */
+    private String providerTurnFailureText(Map<String, Object> latestWorkerMetadata) {
+        String turnStatus = metadataString(latestWorkerMetadata, "provider_turn_status");
+        if (turnStatus == null || turnStatus.isBlank()) {
+            return null;
+        }
+        String lower = turnStatus.toLowerCase(Locale.ROOT);
+        boolean failure = List.of("failed", "error", "timeout", "timed_out", "cancelled", "canceled",
+            "interrupted", "partial_timeout", "aborted").contains(lower);
+        return failure ? turnStatus : null;
     }
 
     private String classifyFailureClass(Task task, Map<String, Object> latestWorkerMetadata, String failureSummary) {
@@ -3951,7 +3970,7 @@ public class ControlNodeGraph {
             // 空输出分支误吞（output_text/failure_summary_readable 可能在白名单外）。
             return "worker_budget_exhausted";
         }
-        if (looksLikeEmptyOutputFailure(latestWorkerMetadata)) {
+        if (!providerSideSuccessSignal(latestWorkerMetadata) && looksLikeEmptyOutputFailure(latestWorkerMetadata)) {
             return "worker_runtime_transient";
         }
         if (looksLikeTransientWorkerRuntimeFailure(failureSummary)) {
@@ -4346,6 +4365,14 @@ public class ControlNodeGraph {
         return normalized.length() > limit ? normalized.substring(0, limit).trim() + "..." : normalized;
     }
 
+    /**
+     * 本轮是否成功。
+     *
+     * provider 侧已权威成功时，不再让 worker 自由文本参与失败判定——否则会自指误报：
+     * worker 读了本仓 MEMORY.md / docs 并引用「failed to start codex app-server: Stream Closed」
+     * 这类排障记录，完成的轮次被判 transient 失败，整轮重跑白烧 token。
+     * 2026-12-05 M5 批次实测：7 个任务里 2 个命中，重跑分别多烧 440873 / 596873 token。
+     */
     private boolean successfulCurrentRound(Task task, Map<String, Object> latestWorkerMetadata, String latestOutput) {
         String executionStatus = metadataString(latestWorkerMetadata, "execution_status");
         if (isFailedExecutionStatus(executionStatus)) {
@@ -4363,8 +4390,53 @@ public class ControlNodeGraph {
             metadataString(latestWorkerMetadata, "artifact_content"),
             metadataString(latestWorkerMetadata, "summary")
         );
+        if (providerSideSuccessSignal(latestWorkerMetadata)) {
+            // provider 侧已权威成功：自由文本命中失败字面量不得推翻成功判定（自指误报，见方法注释）。
+            return !looksLikeLocalWorkspaceAccessRefusal(task, latestWorkerMetadata, currentOutput);
+        }
         return !looksLikeTransientWorkerRuntimeFailure(currentOutput)
             && !looksLikeLocalWorkspaceAccessRefusal(task, latestWorkerMetadata, currentOutput);
+    }
+
+    /**
+     * provider 侧权威成功信号：执行状态成功 + 无 provider 错误 + 退出码为 0。
+     *
+     * 命中时，worker 的自由文本不参与失败判定。worker 引用了外部文档里出现的失败字面量，
+     * 不等于本轮真的失败（自指误报）。真正的 provider 失败会带 provider_error /
+     * provider_failure_class，或 execution_status 本身就是失败态。
+     */
+    private boolean providerSideSuccessSignal(Map<String, Object> latestWorkerMetadata) {
+        if (latestWorkerMetadata == null || latestWorkerMetadata.isEmpty()) {
+            return false;
+        }
+        String executionStatus = metadataString(latestWorkerMetadata, "execution_status");
+        if (executionStatus == null
+            || !List.of("completed", "complete", "succeeded", "success", "done")
+                .contains(executionStatus.toLowerCase(Locale.ROOT))) {
+            return false;
+        }
+        if (hasProviderFailureSignal(latestWorkerMetadata)) {
+            return false;
+        }
+        if (blankToNull(metadataString(latestWorkerMetadata, "provider_failure_class")) != null) {
+            return false;
+        }
+        Integer exitCode = metadataInt(latestWorkerMetadata, "exit_code");
+        if (exitCode != null && exitCode != 0) {
+            return false;
+        }
+        String outcome = metadataString(latestWorkerMetadata, "execution_outcome");
+        if (outcome != null && !outcome.toUpperCase(Locale.ROOT).startsWith("COMPLETED")) {
+            return false;
+        }
+        String turnStatus = metadataString(latestWorkerMetadata, "provider_turn_status");
+        if (turnStatus != null && !turnStatus.isBlank()) {
+            String lower = turnStatus.toLowerCase(Locale.ROOT);
+            if (!List.of("completed", "complete", "succeeded", "success", "done").contains(lower)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private String sanitizeReadableFailureSummary(String worker, String raw) {
