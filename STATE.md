@@ -1009,7 +1009,9 @@ elease | 维持 | docs/release/README.md | 本轮未触及 |
   ——判定开销随 worker 产出体量近似线性放大，分级降级须给产出体量设上限，不能只给「是否判定」设开关。
 - 写回：`docs/tiered-degradation-config.md`（新增「M5 第二批」节）、`docs/provider/PROGRESS.md`、
   `docs/m5-sample-ledger.jsonl`（+7 行）、本文件。
-- blocker：high=无；medium=M5 两口径结论不同（8.42% vs 10.33%），口径须登记且禁止混算，
-  仓库内已登记、Bitable 侧未写；low=M1 缺配对对照组、M4 缺负类样本，产出体量阈值无实验支撑。
-- 下一步：把 M5 口径登记到 Bitable（append-only），并设计一轮带对照组的 M1 配对实验
-  （同任务集开/关判定，bootstrap CI 下界 >10% 降本）；M4 需先造负类样本（该判定不判定 / 不该判定却判定）。
+- blocker：high=无；medium=M5 两口径结论不同（8.42% vs 10.33%），口径须登记且禁止混算——
+  仓库与 Bitable 两侧均已登记（方向 B 行 reczz28Yx70z8wBv「衡量指标」列 append-only 追加，已读回校验）；
+  low=M1 缺配对对照组、M4 缺负类样本，产出体量阈值无实验支撑。
+- 下一步：设计并跑一轮带对照组的 M1 配对实验（同任务集开/关判定，bootstrap CI 下界 >10% 降本），
+  顺带扫产出体量阈值；M4 需先造负类样本（该判定不判定 / 不该判定却判定）。
+  M5 口径登记本轮已落地（仓库 docs/tiered-degradation-config.md + Bitable reczz28Yx70z8wBv「衡量指标」列）。
